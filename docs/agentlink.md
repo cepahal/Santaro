@@ -17,22 +17,22 @@ Windows). Set `AGENTLINK_HOME` to use another folder; every tool honours it.
   "version": 1,
   "name": "santaro",
   "pid": 4242,
-  "mcp":    { "command": "/abs/path/santaro-router", "args": [], "env": {} },
-  "http":   { "url": "http://127.0.0.1:53211", "token": "…" },
+  "mcp": { "command": "/abs/path/santaro-router", "args": [], "env": {} },
+  "http": { "url": "http://127.0.0.1:53211", "token": "…" },
   "launch": { "command": "/abs/path/node", "args": ["/abs/path/index.js", "start"], "env": {} },
-  "info":   { }
+  "info": {}
 }
 ```
 
-| Field    | Meaning |
-| -------- | ------- |
-| `version`| Format version. Readers ignore entries with any other version. |
-| `name`   | `baton`, `santaro` or `keegan`; equals the file name. |
-| `pid`    | The process holding the live endpoint, or `null`. |
-| `mcp`    | How an MCP client starts this tool's stdio server. |
-| `http`   | A live loopback endpoint and its bearer token, while the tool runs. Readers accept only `127.0.0.1`, `localhost` or `[::1]`. |
-| `launch` | How to start the tool in the background (Baton's daemon). |
-| `info`   | Tool-specific details, below. |
+| Field     | Meaning                                                                                                                      |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `version` | Format version. Readers ignore entries with any other version.                                                               |
+| `name`    | `baton`, `santaro` or `keegan`; equals the file name.                                                                        |
+| `pid`     | The process holding the live endpoint, or `null`.                                                                            |
+| `mcp`     | How an MCP client starts this tool's stdio server.                                                                           |
+| `http`    | A live loopback endpoint and its bearer token, while the tool runs. Readers accept only `127.0.0.1`, `localhost` or `[::1]`. |
+| `launch`  | How to start the tool in the background (Baton's daemon).                                                                    |
+| `info`    | Tool-specific details, below.                                                                                                |
 
 Writers replace the file atomically and make it owner-only on macOS and Linux,
 since it can hold a token. On shutdown a tool clears `pid` and `http` but keeps
@@ -61,13 +61,13 @@ sidebar (`pnpm build:mcp-app`), when present.
 
 ## Who uses what
 
-| Reader  | Reads    | For |
-| ------- | -------- | --- |
-| Baton   | santaro  | Live delegated runs and usage (HTTP feed), and the router binary for **New delegation**. |
-| Baton   | keegan   | The vault and project list for orchestrator instructions, and Keegan's MCP server for `search_project`. |
-| Santaro | baton    | `open_baton`: the sidebar HTML, the daemon port, and how to start the daemon. |
-| Santaro | keegan   | When a delegated task's working directory is inside an indexed project, the worker's prompt says how to query Keegan's code graph. |
-| Keegan  | santaro  | `santaro_activity`: recent delegated tasks inside a project. |
+| Reader  | Reads   | For                                                                                                                                |
+| ------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Baton   | santaro | Live delegated runs and usage (HTTP feed), and the router binary for **New delegation**.                                           |
+| Baton   | keegan  | The vault and project list for orchestrator instructions, and Keegan's MCP server for `search_project`.                            |
+| Santaro | baton   | `open_baton`: the sidebar HTML, the daemon port, and how to start the daemon.                                                      |
+| Santaro | keegan  | When a delegated task's working directory is inside an indexed project, the worker's prompt says how to query Keegan's code graph. |
+| Keegan  | santaro | `santaro_activity`: recent delegated tasks inside a project.                                                                       |
 
 Environment variables still win over the registry: `SANTARO_BINARY` /
 `SANTARO_CONFIG` in Baton, and `BATON_PORT`, `BATON_MCP_APP_HTML` and
