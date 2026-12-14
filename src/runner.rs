@@ -1,0 +1,909 @@
+use crate::token_usage::TokenCounter;
+use crate::{
+    config::{Backend, Config, prompt_prefix},
+    db::{Checkpoint, Db, now},
+    observed::{self, Observed},
+};
+use anyhow::{Context, Result};
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use regex::bytes::Regex;
+use serde_json::Value;
+use std::{
+    collections::VecDeque, ffi::OsStr, io::ErrorKind, path::Path, process::Stdio, sync::LazyLock,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    time::{self, Instant, MissedTickBehavior},
+};
+use tokio_util::sync::CancellationToken;
+
+/// Told to a backend whose permission mode cannot run commands unattended.
+pub const NO_COMMANDS: &str = "\n\nThis CLI runs unattended without permission to run shell commands, so do not try to run any (no tests, installs, builds, docker, or servers). Make the code and file changes only. In your final answer, list under \"Commands to verify\" the exact commands the orchestrator should run, in order. Report SANTARO_STATUS: COMPLETE when the requested file changes are done.";
+
+static QUOTA_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)\b(?:429|rate[ -]limit(?:ed| exceeded)?|usage limit|usage_limit_reached|quota exceeded|resource_exhausted|spend cap)\b")
+        .expect("valid quota regex")
+});
+
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub model: Backend,
+    pub output_bytes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Incomplete,
+    Failed,
+    RateLimited,
+    TimedOut,
+    Cancelled,
+}
+
+impl Outcome {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Incomplete => "incomplete",
+            Self::Failed | Self::RateLimited | Self::Cancelled => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+struct Tail {
+    bytes: VecDeque<u8>,
+    length: u64,
+    limit: usize,
+    scan: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl Tail {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            length: 0,
+            limit,
+            scan: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], scan_quota: bool) -> bool {
+        self.length += bytes.len() as u64;
+        self.pending.extend_from_slice(bytes);
+        let found = if scan_quota {
+            self.scan.extend_from_slice(bytes);
+            let matched = QUOTA_MESSAGE.is_match(&self.scan);
+            let keep = self.scan.len().saturating_sub(64);
+            self.scan.drain(..keep);
+            matched
+        } else {
+            false
+        };
+
+        let first = bytes.len().saturating_sub(self.limit);
+        let bytes = &bytes[first..];
+        let excess = (self.bytes.len() + bytes.len()).saturating_sub(self.limit);
+        self.bytes.drain(..excess);
+        self.bytes.extend(bytes);
+        found
+    }
+}
+
+pub struct Run<'a> {
+    pub db: &'a Db,
+    pub config: &'a Config,
+    pub child_path: &'a OsStr,
+    pub model: Backend,
+    pub attempt: i64,
+    pub prompt: &'a str,
+    pub working_dir: &'a Path,
+    pub progress: &'a watch::Sender<Option<Progress>>,
+    pub cancel: &'a CancellationToken,
+    /// Set for Codex and Claude runs that may hand subtasks to agy or the local model.
+    pub worker: Option<&'a WorkerLink>,
+    /// The login to run under, when the backend has several.
+    pub account: Option<&'a crate::config::Account>,
+}
+
+/// Who a delegated worker is, so its own Santaro calls link back to it in Baton.
+pub struct WorkerLink {
+    pub task_id: String,
+    pub orchestrator_id: Option<String>,
+}
+
+/// Told to a worker that has its own Santaro tools.
+pub const WORKER_TOOLS: &str = "\n\nYou have Santaro MCP tools. Hand self-contained subtasks (research, boilerplate, a separate file) to agy with route_task (async_mode=true, then wait_for_tasks), and send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes. Your own run stays responsible for the result: check what they return before you report COMPLETE.";
+
+impl Run<'_> {
+    pub async fn execute(self) -> Result<Outcome> {
+        let backend = self.config.backend(self.model);
+        let routing = &self.config.routing;
+        let started = Instant::now();
+        let with_note;
+        let prompt = if backend.run_commands {
+            self.prompt
+        } else {
+            with_note = format!("{}{NO_COMMANDS}", self.prompt);
+            &with_note
+        };
+        let mut tokens = TokenCounter::default();
+        let mut inspector = StdoutInspector::default();
+        let mut stdout = Tail::new(routing.output_bytes_per_stream);
+        let mut stderr = Tail::new(routing.output_bytes_per_stream);
+        let checkpoint = |stdout: &Tail, stderr: &Tail| {
+            let estimate = backend.estimate(
+                self.prompt.len() as u64 + stdout.length,
+                started.elapsed().as_secs_f64(),
+            );
+            (stdout.length, stderr.length, estimate)
+        };
+        let with_tools;
+        let keegan = crate::discovery::keegan_hint(self.working_dir).unwrap_or_default();
+        let prompt = if self.worker.is_some() || !keegan.is_empty() {
+            let tools = if self.worker.is_some() {
+                WORKER_TOOLS
+            } else {
+                ""
+            };
+            with_tools = format!("{prompt}{tools}{keegan}");
+            &with_tools
+        } else {
+            prompt
+        };
+        let mut args: Vec<String> = backend
+            .args
+            .iter()
+            .map(|arg| match prompt_prefix(arg) {
+                Some(prefix) => format!("{prefix}{prompt}"),
+                None => arg.clone(),
+            })
+            .collect();
+        if let Some(worker) = self.worker {
+            worker_args(self.model, worker, &mut args);
+        }
+        let mut command = CommandWrap::with_new(&backend.binary, |command| {
+            command
+                .args(&args)
+                .current_dir(self.working_dir)
+                .env("PATH", self.child_path);
+            if let (Some(account), Some(var)) =
+                (self.account, crate::accounts::home_var(self.model))
+            {
+                command.env(var, &account.home);
+            }
+            command
+                .stdin(if backend.stdin_prompt {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        });
+        #[cfg(unix)]
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(windows)]
+        command.wrap(process_wrap::tokio::JobObject);
+        command.wrap(KillOnDrop);
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let reason = format!("Could not launch {}: {error}", self.model.name());
+                self.db.finish_attempt(
+                    self.attempt,
+                    &Checkpoint {
+                        stdout: &[],
+                        stderr: &[],
+                        stdout_bytes: 0,
+                        stderr_bytes: 0,
+                        estimate: 0.0,
+                        stdout_chunk: &[],
+                        stderr_chunk: &[],
+                        tokens: None,
+                    },
+                    "failed",
+                    None,
+                    Some(&reason),
+                    Some(routing.failure_backoff_seconds as i64),
+                )?;
+                return Ok(Outcome::Failed);
+            }
+        };
+        let mut stdout_pipe = child.stdout().take().context("stdout pipe unavailable")?;
+        let mut stderr_pipe = child.stderr().take().context("stderr pipe unavailable")?;
+        let mut child_stdin = child.stdin().take();
+        let send_prompt = async {
+            if let Some(mut pipe) = child_stdin.take() {
+                pipe.write_all(prompt.as_bytes()).await?;
+                pipe.shutdown().await?;
+            }
+            std::io::Result::Ok(())
+        };
+        tokio::pin!(send_prompt);
+        let mut input_pending = true;
+        let mut stdout_buffer = [0; 8192];
+        let mut stderr_buffer = [0; 8192];
+        let (mut stdout_open, mut stderr_open) = (true, true);
+        let mut exit = None;
+        let mut terminal: Option<(Outcome, String)> = None;
+        let mut rate_grace = None;
+        let mut killed = false;
+        let mut deadline = started + Duration::from_secs(routing.timeout_seconds);
+        let interval = Duration::from_secs(routing.checkpoint_seconds);
+        let mut ticker = time::interval_at(started + interval, interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        self.progress.send_replace(Some(Progress {
+            model: self.model,
+            output_bytes: 0,
+        }));
+
+        while exit.is_none() || stdout_open || stderr_open {
+            let mut rate_limit = false;
+            let mut flush = false;
+            tokio::select! {
+                result = &mut send_prompt, if input_pending => {
+                    input_pending = false;
+                    if let Err(error) = result
+                        && error.kind() != ErrorKind::BrokenPipe && terminal.is_none()
+                    {
+                        terminal = Some((Outcome::Failed, format!("Writing prompt: {error}")));
+                        deadline = Instant::now();
+                    }
+                }
+                result = stdout_pipe.read(&mut stdout_buffer), if stdout_open => {
+                    match result {
+                        Ok(0) => stdout_open = false,
+                        Ok(count) => {
+                            let chunk = &stdout_buffer[..count];
+                            tokens.push(self.model, chunk);
+                            rate_limit = inspector.push(self.model, chunk);
+                            stdout.push(chunk, false);
+                        }
+                        Err(error) => {
+                            stdout_open = false;
+                            if terminal.is_none() {
+                                terminal = Some((Outcome::Failed, format!("Reading stdout: {error}")));
+                                deadline = Instant::now();
+                            }
+                        }
+                    }
+                }
+                result = stderr_pipe.read(&mut stderr_buffer), if stderr_open => {
+                    match result {
+                        Ok(0) => stderr_open = false,
+                        Ok(count) => {
+                            let chunk = &stderr_buffer[..count];
+                            inspector.stderr(chunk);
+                            rate_limit = stderr.push(chunk, true);
+                        }
+                        Err(error) => {
+                            stderr_open = false;
+                            if terminal.is_none() {
+                                terminal = Some((Outcome::Failed, format!("Reading stderr: {error}")));
+                                deadline = Instant::now();
+                            }
+                        }
+                    }
+                }
+                result = child.wait(), if exit.is_none() && !killed => {
+                    match result {
+                        Ok(status) => exit = Some(status),
+                        Err(error) => {
+                            terminal.get_or_insert_with(|| (Outcome::Failed, format!("Waiting for CLI: {error}")));
+                            deadline = Instant::now();
+                        }
+                    }
+                }
+                () = self.cancel.cancelled(), if !killed && !matches!(&terminal, Some((Outcome::Cancelled, _))) => {
+                    terminal = Some((Outcome::Cancelled, "Request cancelled".into()));
+                    deadline = Instant::now();
+                }
+                () = time::sleep_until(rate_grace.unwrap_or(deadline).min(deadline)) => {
+                    if killed { break; }
+                    if terminal.is_none() {
+                        terminal = Some((Outcome::TimedOut, "CLI exceeded the configured execution timeout".into()));
+                    }
+                    if let Err(error) = child.start_kill() {
+                        tracing::debug!(%error, "CLI process group was already gone or could not be killed");
+                    }
+                    killed = true;
+                    rate_grace = None;
+                    deadline = Instant::now() + Duration::from_secs(1);
+                }
+                _ = ticker.tick() => flush = true,
+            }
+            if flush || stdout.pending.len() + stderr.pending.len() >= 64 * 1024 {
+                let (stdout_bytes, stderr_bytes, estimate) = checkpoint(&stdout, &stderr);
+                self.db.checkpoint(
+                    self.attempt,
+                    &Checkpoint {
+                        stdout: stdout.bytes.make_contiguous(),
+                        stderr: stderr.bytes.make_contiguous(),
+                        stdout_bytes,
+                        stderr_bytes,
+                        estimate,
+                        stdout_chunk: &stdout.pending,
+                        stderr_chunk: &stderr.pending,
+                        tokens: tokens.total,
+                    },
+                )?;
+                stdout.pending.clear();
+                stderr.pending.clear();
+                self.progress.send_replace(Some(Progress {
+                    model: self.model,
+                    output_bytes: stdout_bytes + stderr_bytes,
+                }));
+            }
+            if rate_limit && terminal.is_none() {
+                terminal = Some((
+                    Outcome::RateLimited,
+                    "CLI reported a rate or quota limit".into(),
+                ));
+                rate_grace = Some(Instant::now() + Duration::from_millis(300));
+            }
+        }
+
+        if killed && exit.is_none() {
+            exit = time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok);
+        }
+        tokens.finish_line(self.model);
+        if inspector.finish_line(self.model) && terminal.is_none() {
+            terminal = Some((
+                Outcome::RateLimited,
+                "CLI reported a rate or quota limit".into(),
+            ));
+        }
+        let (outcome, reason) = match terminal {
+            Some((outcome, reason)) => (outcome, Some(reason)),
+            None => match exit {
+                Some(status) if status.success() => {
+                    match classify_completion(
+                        inspector.final_answer.as_deref(),
+                        inspector.has_denied_actions,
+                    ) {
+                        None => (Outcome::Completed, None),
+                        Some(reason) => (
+                            Outcome::Incomplete,
+                            Some(match inspector.denial_summary(self.model) {
+                                Some(denied) => format!("{denied}\n{reason}"),
+                                None => reason,
+                            }),
+                        ),
+                    }
+                }
+                Some(status) => (Outcome::Failed, Some(format!("CLI exited with {status}"))),
+                None => (Outcome::Failed, Some("CLI exit status unavailable".into())),
+            },
+        };
+        let cooldown = match outcome {
+            // Only this account is spent; the router decides when the whole backend is.
+            Outcome::RateLimited if self.account.is_some() => {
+                let account = self.account.expect("checked");
+                self.db.set_cooldown(
+                    &crate::accounts::key(self.model, account),
+                    now() + routing.quota_backoff_seconds as i64,
+                )?;
+                None
+            }
+            Outcome::RateLimited => Some(routing.quota_backoff_seconds as i64),
+            Outcome::Failed | Outcome::TimedOut => Some(routing.failure_backoff_seconds as i64),
+            Outcome::Completed | Outcome::Incomplete | Outcome::Cancelled => None,
+        };
+        let (stdout_bytes, stderr_bytes, estimate) = checkpoint(&stdout, &stderr);
+        self.db.finish_attempt(
+            self.attempt,
+            &Checkpoint {
+                stdout: stdout.bytes.make_contiguous(),
+                stderr: stderr.bytes.make_contiguous(),
+                stdout_bytes,
+                stderr_bytes,
+                estimate,
+                stdout_chunk: &stdout.pending,
+                stderr_chunk: &stderr.pending,
+                tokens: tokens.total,
+            },
+            outcome.status(),
+            exit.and_then(|status| status.code()),
+            reason.as_deref(),
+            cooldown,
+        )?;
+        // An account's reading lives under its own home; the backend row stays pooled.
+        if self.account.is_none()
+            && let Some(reading) = self.reading(&inspector)
+        {
+            self.db.observe(self.model.name(), now(), &reading)?;
+        }
+        Ok(outcome)
+    }
+
+    /// The backend's own quota reading from this run, if it reported one.
+    fn reading(&self, inspector: &StdoutInspector) -> Option<Observed> {
+        match self.model {
+            Backend::Claude => inspector.observed.clone(),
+            Backend::Codex => {
+                let thread = inspector.thread_id.as_deref()?;
+                let sessions = observed::codex_sessions_dir()?;
+                observed::codex_latest_for(&sessions, thread).map(|(_, reading)| reading)
+            }
+            Backend::Agy => None,
+        }
+    }
+}
+
+/// The environment a worker's own Santaro server runs with.
+fn worker_env(worker: &WorkerLink) -> Vec<(String, String)> {
+    let mut env = vec![("SANTARO_WORKER_TASK".to_string(), worker.task_id.clone())];
+    if let Some(id) = &worker.orchestrator_id {
+        env.push(("SANTARO_ORCHESTRATOR_ID".into(), id.clone()));
+    }
+    for key in [
+        "SANTARO_CONFIG",
+        "LLM_ROUTER_CONFIG",
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PATH",
+        "SystemRoot",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            env.push((key.into(), value));
+        }
+    }
+    env
+}
+
+/// Adds this router as an MCP server to a Codex or Claude command line.
+fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.to_string_lossy().into_owned();
+    let env = worker_env(worker);
+    match model {
+        Backend::Claude => {
+            let env: serde_json::Map<String, Value> = env
+                .into_iter()
+                .map(|(key, value)| (key, Value::String(value)))
+                .collect();
+            let config =
+                serde_json::json!({ "mcpServers": { "santaro": { "command": exe, "env": env } } });
+            args.push("--mcp-config".into());
+            args.push(config.to_string());
+        }
+        Backend::Codex => {
+            // TOML literal strings: Windows paths keep their backslashes.
+            let literal = |text: &str| {
+                if text.contains('\'') || text.contains('\n') {
+                    serde_json::to_string(text).unwrap_or_default()
+                } else {
+                    format!("'{text}'")
+                }
+            };
+            let mut extra = vec![
+                "-c".to_string(),
+                format!("mcp_servers.santaro.command={}", literal(&exe)),
+            ];
+            for (key, value) in env {
+                extra.push("-c".into());
+                extra.push(format!("mcp_servers.santaro.env.{key}={}", literal(&value)));
+            }
+            // Options go after the exec subcommand when there is one.
+            let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
+            args.splice(at..at, extra);
+        }
+        Backend::Agy => {}
+    }
+}
+
+const MAX_EVENT_LINE: usize = 2 * 1024 * 1024;
+const MAX_REASON: usize = 4096;
+
+const MAX_DENIALS: usize = 8;
+
+#[derive(Default)]
+struct StdoutInspector {
+    line: Vec<u8>,
+    skip_line: bool,
+    final_answer: Option<String>,
+    has_denied_actions: bool,
+    /// Commands or tools the backend's permission layer refused, for the reason text.
+    denials: Vec<String>,
+    observed: Option<Observed>,
+    thread_id: Option<String>,
+    stderr_tail: String,
+}
+
+impl StdoutInspector {
+    fn deny(&mut self, what: String) {
+        let what = what.trim().chars().take(160).collect::<String>();
+        if !what.is_empty() && self.denials.len() < MAX_DENIALS && !self.denials.contains(&what) {
+            self.denials.push(what);
+        }
+    }
+
+    fn stderr(&mut self, chunk: &[u8]) {
+        self.stderr_tail.push_str(&String::from_utf8_lossy(chunk));
+        if self.stderr_tail.len() > 16 * 1024 {
+            let cut = self
+                .stderr_tail
+                .ceil_char_boundary(self.stderr_tail.len() - 8 * 1024);
+            self.stderr_tail.drain(..cut);
+        }
+        // Codex and agy report refused approvals only on stderr.
+        if self.stderr_tail.contains("approval request failed")
+            || self.stderr_tail.contains("headless mode cannot prompt")
+        {
+            self.has_denied_actions = true;
+        }
+    }
+
+    /// One line naming what was refused and what to do about it.
+    fn denial_summary(&self, model: Backend) -> Option<String> {
+        if self.denials.is_empty() && !self.has_denied_actions {
+            return None;
+        }
+        let what = if self.denials.is_empty() {
+            "shell commands".to_string()
+        } else {
+            self.denials
+                .iter()
+                .map(|item| format!("`{item}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Some(format!(
+            "PERMISSION_DENIED: {}'s permission mode refused {what}. It runs unattended and cannot ask for approval. Run the commands with run_local, or allow commands in this backend's Santaro config args.",
+            model.name()
+        ))
+    }
+
+    fn push(&mut self, model: Backend, chunk: &[u8]) -> bool {
+        let mut rate_limit = false;
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            if !self.skip_line {
+                if self.line.len() + part.len() <= MAX_EVENT_LINE {
+                    self.line.extend_from_slice(part);
+                } else {
+                    self.line.clear();
+                    self.skip_line = true;
+                }
+            }
+            if part.ends_with(b"\n") && self.finish_line(model) {
+                rate_limit = true;
+            }
+        }
+        rate_limit
+    }
+
+    fn finish_line(&mut self, model: Backend) -> bool {
+        let mut rate_limit = false;
+        if !self.skip_line
+            && let Ok(record) = serde_json::from_slice::<Value>(&self.line)
+        {
+            if is_quota_event(model, &record) {
+                rate_limit = true;
+            }
+            self.extract_completion(model, &record);
+        }
+        self.line.clear();
+        self.skip_line = false;
+        rate_limit
+    }
+
+    fn extract_completion(&mut self, model: Backend, record: &Value) {
+        match model {
+            Backend::Claude if record["type"].as_str() == Some("rate_limit_event") => {
+                if let Some(reading) = observed::claude(record) {
+                    self.observed = Some(reading);
+                }
+            }
+            Backend::Claude
+                if record["type"].as_str() == Some("system")
+                    && record["subtype"].as_str() == Some("permission_denied") =>
+            {
+                self.has_denied_actions = true;
+                let message = record["message"].as_str().unwrap_or("");
+                let target = message
+                    .rsplit_once("requires approval: ")
+                    .map(|(_, command)| command.to_string())
+                    .unwrap_or_else(|| {
+                        record["tool_name"].as_str().unwrap_or("a tool").to_string()
+                    });
+                self.deny(target);
+            }
+            Backend::Codex if record["type"].as_str() == Some("thread.started") => {
+                self.thread_id = record["thread_id"].as_str().map(str::to_string);
+            }
+            Backend::Agy
+                if record["event"].as_str() == Some("step_update")
+                    && record["step_update"]["state"].as_str() == Some("ERROR") =>
+            {
+                let info = &record["step_update"]["tool_info"];
+                let message = info["error"]["message"].as_str().unwrap_or("");
+                if message.contains("permission") && message.contains("denied") {
+                    self.has_denied_actions = true;
+                    let command = info["parameters"]["CommandLine"]
+                        .as_str()
+                        .or_else(|| info["name"].as_str())
+                        .unwrap_or("a tool");
+                    self.deny(command.to_string());
+                }
+            }
+            Backend::Claude if record["type"].as_str() == Some("result") => {
+                if let Some(text) = record["result"].as_str() {
+                    self.final_answer = Some(text.to_string());
+                }
+                if record["permission_denials"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    self.has_denied_actions = true;
+                }
+            }
+            Backend::Agy if record["event"].as_str() == Some("result") => {
+                let result = &record["result"];
+                if let Some(text) = result["response"].as_str() {
+                    self.final_answer = Some(text.to_string());
+                }
+                if result["denied_actions"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    self.has_denied_actions = true;
+                }
+            }
+            Backend::Codex
+                if record["type"].as_str() == Some("item.completed")
+                    && record["item"]["type"].as_str() == Some("agent_message") =>
+            {
+                if let Some(text) = record["item"]["text"].as_str() {
+                    self.final_answer = Some(text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_quota_event(model: Backend, record: &Value) -> bool {
+    match model {
+        Backend::Claude => match record["type"].as_str() {
+            // "allowed_warning" still allows the request, and overage keeps a rejected one going.
+            Some("rate_limit_event") => {
+                let info = &record["rate_limit_info"];
+                info["status"].as_str() == Some("rejected")
+                    && info["isUsingOverage"].as_bool() != Some(true)
+            }
+            Some("error") => QUOTA_MESSAGE.is_match(record.to_string().as_bytes()),
+            Some("result") if record["is_error"].as_bool() == Some(true) => {
+                record["api_error_status"].as_u64() == Some(429)
+                    || QUOTA_MESSAGE.is_match(record["result"].as_str().unwrap_or("").as_bytes())
+            }
+            _ => false,
+        },
+        Backend::Codex => match record["type"].as_str() {
+            Some("error") => QUOTA_MESSAGE.is_match(record.to_string().as_bytes()),
+            Some("turn.failed") => QUOTA_MESSAGE.is_match(record["error"].to_string().as_bytes()),
+            _ => false,
+        },
+        Backend::Agy => match record["event"].as_str() {
+            Some("error") => QUOTA_MESSAGE.is_match(record.to_string().as_bytes()),
+            Some("result")
+                if record["result"]["status"]
+                    .as_str()
+                    .is_some_and(|s| s != "SUCCESS") =>
+            {
+                // Only the error fields: the result also carries the assistant's response.
+                ["status", "error", "message"].iter().any(|key| {
+                    QUOTA_MESSAGE.is_match(record["result"][*key].to_string().as_bytes())
+                })
+            }
+            _ => false,
+        },
+    }
+}
+
+fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> Option<String> {
+    let answer = final_answer.unwrap_or("").trim();
+    if answer.is_empty() {
+        return Some("Backend produced an empty final answer".into());
+    }
+    // Backends often wrap the marker in Markdown. The last one wins, because an
+    // answer can quote the marker before giving its verdict.
+    let decoration = |c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_');
+    let marker = answer
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let rest = line
+                .trim_start_matches(decoration)
+                .strip_prefix("SANTARO_STATUS:")?;
+            Some((index, rest.trim_matches(decoration)))
+        })
+        .last();
+    if let Some((index, status)) = marker {
+        if let Some(rest) = status.strip_prefix("INCOMPLETE") {
+            let rest =
+                rest.trim_start_matches(|c| decoration(c) || matches!(c, ':' | '.' | '-' | '—'));
+            let trailing = answer
+                .lines()
+                .skip(index + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut details = format!("{rest}\n{}", trailing.trim()).trim().to_string();
+            if details.is_empty() {
+                return Some("Backend reported SANTARO_STATUS: INCOMPLETE".into());
+            }
+            // The details go into the next prompt, which can be a command-line argument.
+            details.truncate(details.floor_char_boundary(MAX_REASON));
+            return Some(details);
+        }
+        if status.trim_end_matches(|c| decoration(c) || c == '.') == "COMPLETE" {
+            return None;
+        }
+    }
+    has_denied_actions
+        .then(|| "Backend reported denied actions without SANTARO_STATUS: COMPLETE".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_quota_strings_in_tool_results_and_allowed_rate_limit_events() {
+        let mut claude = StdoutInspector::default();
+        let allowed = br#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"429 rate limit exceeded quota exceeded"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"usage limit resource_exhausted"}]}}
+"#;
+        assert!(!claude.push(Backend::Claude, allowed));
+
+        let mut codex = StdoutInspector::default();
+        let codex_file_read = br#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"rate_limit_event quota exceeded 429"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Found quota exceeded in runner.rs\nSANTARO_STATUS: COMPLETE"}}
+"#;
+        assert!(!codex.push(Backend::Codex, codex_file_read));
+    }
+
+    #[test]
+    fn detects_real_quota_events() {
+        let mut claude = StdoutInspector::default();
+        assert!(claude.push(
+            Backend::Claude,
+            br#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}
+"#,
+        ));
+
+        let mut codex = StdoutInspector::default();
+        assert!(codex.push(
+            Backend::Codex,
+            br#"{"type":"turn.failed","error":{"message":"usage limit reached"}}
+"#,
+        ));
+    }
+
+    fn is_quota(model: Backend, record: serde_json::Value) -> bool {
+        StdoutInspector::default().push(model, format!("{record}\n").as_bytes())
+    }
+
+    #[test]
+    fn only_error_fields_of_real_events_report_quota() {
+        use serde_json::json;
+        let words = "429 rate-limit usage limit quota exceeded resource_exhausted";
+        // agy streams its own prose as text_delta while it reads or writes this source.
+        assert!(!is_quota(
+            Backend::Agy,
+            json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": words}}),
+        ));
+        assert!(!is_quota(
+            Backend::Agy,
+            json!({"event": "result", "result": {"status": "ERROR", "response": words, "usage": {"total_tokens": 429}}}),
+        ));
+        assert!(is_quota(
+            Backend::Agy,
+            json!({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED"}}),
+        ));
+        for info in [
+            json!({"status": "allowed_warning"}),
+            json!({"status": "rejected", "isUsingOverage": true}),
+        ] {
+            assert!(!is_quota(
+                Backend::Claude,
+                json!({"type": "rate_limit_event", "rate_limit_info": info}),
+            ));
+        }
+        assert!(is_quota(
+            Backend::Claude,
+            json!({"type": "result", "is_error": true, "api_error_status": 429, "result": "You've hit your limit"}),
+        ));
+        assert!(!is_quota(
+            Backend::Claude,
+            json!({"type": "result", "is_error": false, "result": words}),
+        ));
+    }
+
+    #[test]
+    fn reads_the_last_status_marker_through_markdown() {
+        let verdict = |answer| classify_completion(Some(answer), true);
+        assert_eq!(verdict("Done.\n`SANTARO_STATUS: COMPLETE`"), None);
+        assert_eq!(verdict("**SANTARO_STATUS:** COMPLETE."), None);
+        assert_eq!(
+            verdict("SANTARO_STATUS: INCOMPLETE is one marker.\nSANTARO_STATUS: COMPLETE"),
+            None
+        );
+        assert_eq!(
+            verdict("**SANTARO_STATUS: INCOMPLETE** - tests not run").as_deref(),
+            Some("tests not run")
+        );
+        let long = format!("SANTARO_STATUS: INCOMPLETE {}", "é".repeat(MAX_REASON));
+        assert!(classify_completion(Some(&long), false).unwrap().len() <= MAX_REASON);
+        assert!(classify_completion(None, false).is_some());
+        assert_eq!(classify_completion(Some("Answer only."), false), None);
+    }
+
+    #[test]
+    fn classifies_incomplete_and_complete_outputs() {
+        let mut agy = StdoutInspector::default();
+        agy.push(
+            Backend::Agy,
+            br#"{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":["write_file"]}}
+"#,
+        );
+        assert!(classify_completion(agy.final_answer.as_deref(), agy.has_denied_actions).is_some());
+
+        let mut claude_denied = StdoutInspector::default();
+        claude_denied.push(
+            Backend::Claude,
+            br#"{"type":"result","result":"Tried to edit.","permission_denials":[{"tool":"Edit"}]}
+"#,
+        );
+        assert!(
+            classify_completion(
+                claude_denied.final_answer.as_deref(),
+                claude_denied.has_denied_actions
+            )
+            .is_some()
+        );
+
+        let mut codex_incomplete = StdoutInspector::default();
+        codex_incomplete.push(
+            Backend::Codex,
+            br#"{"type":"item.completed","item":{"type":"agent_message","text":"Edited files.\nSANTARO_STATUS: INCOMPLETE\ntests could not run"}}
+"#,
+        );
+        assert_eq!(
+            classify_completion(
+                codex_incomplete.final_answer.as_deref(),
+                codex_incomplete.has_denied_actions
+            )
+            .as_deref(),
+            Some("tests could not run")
+        );
+
+        let mut claude_complete = StdoutInspector::default();
+        claude_complete.push(
+            Backend::Claude,
+            br#"{"type":"result","result":"All done.\nSANTARO_STATUS: COMPLETE","permission_denials":[{"tool":"Bash"}]}
+"#,
+        );
+        assert_eq!(
+            classify_completion(
+                claude_complete.final_answer.as_deref(),
+                claude_complete.has_denied_actions
+            ),
+            None
+        );
+    }
+}

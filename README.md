@@ -1,0 +1,101 @@
+# Santaro Router
+
+A local-first Rust MCP server for Claude Desktop. Claude can delegate a task in a chosen directory to Codex, Antigravity, or Claude Code. Classification, quota estimates, and task checkpoints stay on this machine. The CLI backends use their own accounts and provider services.
+
+## Build and configure
+
+Santaro runs on macOS, Linux and Windows. Use Rust 1.91 or newer and install and authenticate the backends you want (any of Codex, Antigravity, Claude Code). Build the server with `cargo build --release --locked`, or install it onto your PATH with `cargo install --path . --locked`. The executable is `santaro-router` (`santaro-router.exe` on Windows).
+
+Copy `config.example.toml` to `~/.config/santaro/config.toml` (`%USERPROFILE%\.config\santaro\config.toml` on Windows), or set `SANTARO_CONFIG` to an absolute path. Set each `binary` to an absolute executable path. Use native `.exe` files on Windows. Build the child `PATH` by putting the absolute `extra_path` directories before the inherited GUI `PATH`. The legacy config path and environment variable are still recognized. An existing default state database is imported on the first launch after the old router processes exit.
+
+The sample uses Codex workspace-write and the headless edit modes of Antigravity and Claude Code. Each backend enforces its own permissions. Backends can modify files in the supplied working directory, and retries use that same directory. Use trusted directories and keep concurrently delegated edits in separate worktrees.
+
+Templates use `stdin_prompt = true` for plain prompt text over stdin or substitute `{prompt}` as one argument, including a `--flag={prompt}` form. The runner launches executables directly. Windows command-line length limits apply to argv prompts such as the sample Antigravity template. To use local LLM classification, start Ollama and run `ollama pull qwen2.5-coder:3b`. A disabled, failed, or slow Ollama request falls back to local keywords. The configurable Ollama URL accepts loopback addresses.
+
+## Claude Desktop setup
+
+From Claude Desktop, open **Settings → Developer → Edit Config**. The config file lives at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS and `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Merge the `santaro-router` entry into the existing `mcpServers` object, then quit and reopen Claude Desktop. [MCP local server setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+
+### Windows
+
+```json
+{
+  "mcpServers": {
+    "santaro-router": {
+      "command": "C:\\path\\to\\Santaro\\target\\release\\santaro-router.exe"
+    }
+  }
+}
+```
+
+### macOS and Linux
+
+Replace the checkout location with yours. On Linux, use your MCP client's config file.
+
+```json
+{
+  "mcpServers": {
+    "santaro-router": {
+      "command": "/path/to/Santaro/target/release/santaro-router"
+    }
+  }
+}
+```
+
+In a conversation, enable the router in the **+ → Connectors** menu if your client shows a per-chat connector switch. In the **+** menu, open **Add from Santaro Router** and select `delegate_mode`. If your client exposes the tools without the prompt menu, ask Claude to use `route_task` for this conversation and give it the absolute working directory.
+
+`toggle_router(enabled: false)` persists a server-wide pause on new routing and failover. Running attempts can finish. Call it with `true` to resume. The server spawns a backend only when handling an accepted `route_task` call.
+
+## Baton and Keegan
+
+Santaro works on its own. [Baton](https://github.com/cepahal/baton) (a live
+viewer for agent sessions) and [Keegan](https://github.com/cepahal/keegan) (an
+Obsidian second brain with code graphs) are separate downloads that connect
+automatically through the [agentlink registry](docs/agentlink.md) in
+`~/.agentlink/services/`:
+
+- While it runs, Santaro registers its authenticated loopback feed. Baton shows
+  live delegated runs and usage from it, and Keegan's `santaro_activity` tool
+  lists recent tasks per project (`GET /v1/tasks?under=<dir>`).
+- `open_baton` opens Baton's sidebar using the entry `baton start` registers,
+  and starts the Baton daemon if it is absent.
+- When a delegated task's working directory is inside a project Keegan indexes,
+  the worker's prompt tells it how to query Keegan's code graph first.
+
+SQLite keeps task transitions and raw output chunks in WAL mode; other tools
+read them only through the HTTP feed.
+
+## Tools
+
+| Tool | Inputs and result |
+| --- | --- |
+| `route_task` | `prompt`, absolute `working_dir`, optional category `task_hint`, optional `preferred_model`, and optional booleans `force_override` and `async_mode`. Returns final attempt records or an accepted task ID. |
+| `get_task_status` | `task_id`. Returns elapsed seconds, task state, and each attempt's output tails and exit details. |
+| `get_usage_report` | Returns independent window percentages, weekly reset times, cooldowns, attempt counts, and the persisted enabled setting. |
+| `calibrate_usage` | `model`, optional `five_hour_pct` and `weekly_pct` used, and optional `reset_window` (`five_hour`, `weekly`, or `both`). A five-hour calibration clears that model's local cooldown. |
+| `toggle_router` | `enabled`. Saves the runtime setting in SQLite. |
+| `run_local` | `goal`, absolute `working_dir`, optional `commands`, `background_commands`, `max_steps`, `async_mode`. Runs shell commands through the local Ollama model (`[local]` in the config) so the orchestrator never runs commands itself. Explicit commands run in order and stop at the first failure; destructive commands (force pushes, recursive deletes, Docker prunes, piping to a shell, system paths) are refused. Every command and its output is recorded as a `local` attempt that Baton shows. |
+
+## Routing and recovery
+
+- `src/main.rs` registers the five rmcp tools and `delegate_mode`. Stdout carries MCP messages. The server logs to stderr, and it captures both backend streams separately.
+- `src/classifier.rs` uses an optional Ollama call with a deadline and a regex fallback. A supplied `task_hint` skips classification.
+- `src/router.rs` prefers the requested backend, then task affinity. Codex handles features, Antigravity handles research and review, and Claude handles hard debugging. For general work, Codex and Antigravity compete by `max(five_hour_pct, weekly_pct)`. Claude is reserved for hard debugging, an explicit preference, or final automatic spillover. The default 20-point Claude penalty also applies when ranking routine spillover suggestions.
+- At the configured weekly threshold of 75% by default, a selected backend returns `confirmation_required` with the model, percentage, and available below-threshold spillovers. With the user's approval, pass that model as `preferred_model` and set `force_override: true`, or request an approved spillover. The override applies to the first selected backend. Later retries go through the gate again. A cooldown or full five-hour window makes a backend unavailable.
+- `src/runner.rs` uses Tokio to read both pipes while the CLI runs. It saves configurable output tails every two seconds by default. Synchronous calls with an MCP progress token receive progress notifications. Background calls return an ID and use polling for subsequent progress. Any buffered output depends on the CLI output format. Quota limits are detected only from stderr and structured CLI error or rate-limit events (never from tool results or assistant text). Delegated prompts request a `SANTARO_STATUS: COMPLETE` or `SANTARO_STATUS: INCOMPLETE` marker in the final answer; the last marker line counts. Incomplete attempts (or empty answers / denied actions without `COMPLETE`) fail over without a cooldown, passing remaining work and a partial-changes warning, and end with task status `incomplete` if no backend completes the work, even when a later attempt fails outright. Completion is read from the backends' JSON output, so a backend configured for plain-text output always reports an empty answer. A quota diagnostic, failure, or timeout sets a backend cooldown and moves to the next eligible CLI. The retry receives the latest stdout tail as diagnostic context.
+- Backends with `run_commands = false` are told not to run shell commands and to list the commands to verify instead; the orchestrator then runs them with `run_local`. When a CLI's permission mode refuses a command anyway (Claude `permission_denied`, agy headless auto-deny, Codex approval rejection), the attempt ends `incomplete` with a `PERMISSION_DENIED:` reason naming the command, so the orchestrator can rerun it with `run_local`.
+- Usage is anchored to real readings when the CLIs report them: Claude's `rate_limit_event` (five-hour and weekly utilization and reset times) from its stream, and Codex `rate_limits` from its rollout files under `~/.codex/sessions` (or `CODEX_HOME`). Estimated charges recorded after a reading are added on top until that window resets; models without readings (agy) stay estimates. `get_usage_report` and Baton show which source each window uses.
+- `src/db.rs` stores state in SQLite WAL mode under `~/.local/share/santaro/state.db` by default. Multiple Claude Desktop connections share one state directory and serialize quota admission. A running attempt reserves estimated usage. Finished attempt charges age out of the five-hour window individually, and each seven-day cycle starts from its first recorded activity or a manual reset. Usage weights cover a turn cost, prompt and stdout bytes, and elapsed time. Sample capacities are local estimates. Enter observed `/usage` percentages to improve them.
+- After all connections close and the router starts again, `get_task_status` exposes the last durable checkpoint and marks interrupted attempts failed. The orchestrator can inspect partial workspace changes and submit a continuation. Automatic failover reuses the workspace, so external CLI side effects can carry forward. Each saved stream is a bounded byte tail, with size and truncation fields returned alongside its decoded text. On Unix, a hard server crash can leave a subprocess running until it exits.
+
+## Verification
+
+Run `cargo test --locked`. The suite drives the compiled server using JSON-RPC over stdio and runs fixture subprocesses to exercise discovery, gating, progress, timeouts, retries, persistence, and crash recovery. Window expiration and reservation accounting also have direct SQLite coverage.
+
+Backend references [Codex CLI](https://developers.openai.com/codex/cli/reference), [Antigravity headless mode](https://antigravity.google/docs/cli/headless/), [Claude Code CLI](https://code.claude.com/docs/en/cli-reference), and [Ollama generation](https://docs.ollama.com/api/generate).
+
+## Baton MCP App
+
+Install Baton and run `baton start` once so it registers. Restart Claude Desktop and invoke the `open_baton` prompt from the chat menu. The launcher starts the Baton daemon if it is absent and reuses a running one.
+
+Overrides, set in the Santaro MCP server environment: `BATON_MCP_APP_HTML` (the sidebar HTML), `BATON_PORT`, `BATON_DAEMON_ENTRY` plus `BATON_NODE` (a daemon Baton did not register), and `BATON_AUTOSTART=0` to manage the daemon yourself. For automatic team connection, pass the usual `--server` and `--name` arguments in `BATON_AUTOSTART_ARGS` as a JSON array and set `BATON_TOKEN` in the Santaro server environment.

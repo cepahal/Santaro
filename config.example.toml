@@ -1,0 +1,81 @@
+# Copy to ~/.config/santaro/config.toml or set SANTARO_CONFIG.
+# On Windows, use native .exe files and TOML literal strings for paths.
+# state_dir = '/absolute/alternate/state/directory'
+extra_path = ['/opt/homebrew/bin', '/usr/local/bin']
+
+[routing]
+initially_enabled = true
+weekly_threshold_pct = 75
+claude_penalty_pct = 20
+timeout_seconds = 900
+checkpoint_seconds = 2
+failure_backoff_seconds = 120
+quota_backoff_seconds = 18000
+output_bytes_per_stream = 65536
+
+[classifier]
+enabled = true
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:3b"
+timeout_ms = 1500
+
+# Capacities and weights are placeholders in local estimate units.
+# Tune to observed use with calibrate_usage.
+# run_local: shell commands for the orchestrator, chosen and summarized by a
+# local Ollama model. The orchestrator never runs commands itself.
+[local]
+enabled = true
+model = "qwen3.5:4b"
+timeout_ms = 120000
+max_steps = 8
+command_timeout_seconds = 300
+
+# run_commands = false: the CLI's permission mode (acceptEdits / accept-edits /
+# approvals) cannot run shell commands unattended, so Santaro tells it to make
+# file changes only and list the commands for run_local. Set it to true only
+# after giving the CLI args that allow commands.
+[backends.codex]
+binary = '/opt/homebrew/bin/codex'
+args = ["exec", "-c", "approval_policy=\"never\"", "-c", "sandbox_workspace_write.network_access=true", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", "-"]
+stdin_prompt = true
+run_commands = true
+five_hour_capacity = 100
+weekly_capacity = 500
+turn_weight = 1
+byte_weight = 0.00025
+second_weight = 0.01
+
+[backends.agy]
+binary = '/Users/yourname/.local/bin/agy'
+args = ["--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "stream-json", "--print={prompt}"]
+run_commands = true
+five_hour_capacity = 110
+weekly_capacity = 550
+turn_weight = 1
+byte_weight = 0.00025
+second_weight = 0.01
+
+[backends.claude]
+binary = '/Users/yourname/.local/bin/claude'
+args = ["--print", "--permission-mode", "bypassPermissions", "--verbose", "--output-format", "stream-json"]
+stdin_prompt = true
+run_commands = true
+five_hour_capacity = 80
+weekly_capacity = 300
+turn_weight = 1
+byte_weight = 0.00025
+second_weight = 0.01
+
+# Several Codex logins: Santaro runs each task on the account with the most
+# headroom (from that account's own rate-limit readings) and moves to the next
+# when one hits its limit. Log each one in once:
+#   $env:CODEX_HOME = 'C:\Users\you\.codex-work'; codex login
+# [[backends.codex.accounts]]
+# name = "personal"
+# home = 'C:\Users\you\.codex'
+# [[backends.codex.accounts]]
+# name = "work"
+# home = 'C:\Users\you\.codex-work'
+#
+# [routing] worker_delegation (default true) gives delegated Codex and Claude
+# runs their own Santaro tools, limited to agy and run_local.

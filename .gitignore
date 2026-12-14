@@ -1,0 +1,4 @@
+/target/
+/target-*/
+/config.toml
+/claude_desktop_config.json
