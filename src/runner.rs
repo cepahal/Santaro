@@ -105,20 +105,76 @@ pub struct Run<'a> {
     pub working_dir: &'a Path,
     pub progress: &'a watch::Sender<Option<Progress>>,
     pub cancel: &'a CancellationToken,
-    /// Set for Codex and Claude runs that may hand subtasks to agy or the local model.
+    /// Set for runs that may hand subtasks to the next delegation layer.
     pub worker: Option<&'a WorkerLink>,
     /// The login to run under, when the backend has several.
     pub account: Option<&'a crate::config::Account>,
+    /// The shared directory, when this run works in an isolated worktree of it.
+    pub isolated_from: Option<&'a Path>,
 }
 
 /// Who a delegated worker is, so its own Santaro calls link back to it in Baton.
 pub struct WorkerLink {
     pub task_id: String,
     pub orchestrator_id: Option<String>,
+    /// This run's delegation layer: 1 for a task the orchestrator routed.
+    pub depth: u8,
+    pub max_depth: u8,
 }
 
+impl WorkerLink {
+    /// Whether this run may delegate at all: the last layer only works.
+    pub fn delegates(&self) -> bool {
+        self.depth < self.max_depth
+    }
+
+    /// Who this worker's own subtasks may go to.
+    fn targets(&self, model: Backend) -> String {
+        if self.depth + 1 >= self.max_depth {
+            "the local model only (preferred_model=\"opencode\", Qwen3.6 35B-A3B; it cannot delegate further)".into()
+        } else {
+            let others = [Backend::Codex, Backend::Agy, Backend::Claude]
+                .into_iter()
+                .filter(|other| *other != model)
+                .map(Backend::name)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            format!(
+                "{others} (each may hand pieces on to the local model), or the local model directly (preferred_model=\"opencode\")"
+            )
+        }
+    }
+}
+
+const SHARED_RULES: &str = "List the files each subtask edits in `files`, files it only reads in `reads`, and files it may touch later in `intents`; Santaro leases those claims, runs overlapping writers in isolated worktrees and merges them back, and reports a `conflict` status when a merge needs a person. Your own run stays responsible for the result: check what subtasks return before you report COMPLETE.";
+
 /// Told to a worker that has its own Santaro tools.
-pub const WORKER_TOOLS: &str = "\n\nYou have Santaro MCP tools. Hand self-contained subtasks (research, boilerplate, a separate file) to agy with route_task (async_mode=true, then wait_for_tasks), and send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes. Your own run stays responsible for the result: check what they return before you report COMPLETE.";
+fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> String {
+    let layer = format!(
+        "You are delegation layer {} of {}. Hand self-contained subtasks (research, boilerplate, a separate file) to {}.",
+        worker.depth,
+        worker.max_depth,
+        worker.targets(model)
+    );
+    if model == Backend::Agy {
+        let exe = std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "santaro-router".into());
+        let dir = working_dir.display();
+        return format!(
+            "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model opencode|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
+        );
+    }
+    format!(
+        "\n\nYou have Santaro MCP tools. {layer} Use route_task (async_mode=true, then wait_for_tasks), and send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes. {SHARED_RULES}"
+    )
+}
+
+/// Told to a run that works in an isolated worktree.
+fn isolation_note() -> &'static str {
+    // The shared folder's path is left out on purpose: models that see it write there.
+    "\n\nOther agents are editing the same files at the same time, so you work in a private copy of the project: your current working directory. Read and edit files only inside it, using paths under it, never another copy of the project. When you finish, Santaro merges your changes back; do not commit."
+}
 
 impl Run<'_> {
     pub async fn execute(self) -> Result<Outcome> {
@@ -145,14 +201,30 @@ impl Run<'_> {
         };
         let with_tools;
         let keegan = crate::discovery::keegan_hint(self.working_dir).unwrap_or_default();
-        let prompt = if self.worker.is_some() || !keegan.is_empty() {
-            let tools = if self.worker.is_some() {
-                WORKER_TOOLS
+        let delegating = self.worker.filter(|worker| worker.delegates());
+        let isolated = self.isolated_from;
+        let prompt = if delegating.is_some() || isolated.is_some() || !keegan.is_empty() {
+            let tools = delegating
+                .map(|worker| worker_tools(self.model, worker, self.working_dir))
+                .unwrap_or_default();
+            let isolation = if isolated.is_some() {
+                isolation_note()
             } else {
                 ""
             };
-            with_tools = format!("{prompt}{tools}{keegan}");
+            with_tools = format!("{prompt}{isolation}{tools}{keegan}");
             &with_tools
+        } else {
+            prompt
+        };
+        // Small local models lose track of where they are: say it plainly.
+        let with_place;
+        let prompt = if self.model.is_local() {
+            with_place = format!(
+                "{prompt}\n\nYour working directory is `{}`. Create and edit files there, using that absolute path.",
+                self.working_dir.display()
+            );
+            &with_place
         } else {
             prompt
         };
@@ -164,14 +236,33 @@ impl Run<'_> {
                 None => arg.clone(),
             })
             .collect();
-        if let Some(worker) = self.worker {
+        if let Some(worker) = delegating {
             worker_args(self.model, worker, &mut args);
         }
+        // opencode otherwise resolves its project from its own state, not the working directory.
+        if self.model == Backend::Opencode && !args.iter().any(|arg| arg == "--dir") {
+            let at = usize::from(args.first().is_some_and(|arg| arg == "run"));
+            args.splice(
+                at..at,
+                ["--dir".to_string(), self.working_dir.display().to_string()],
+            );
+        }
+        // agy has no per-run MCP config: it delegates through `santaro-router delegate`,
+        // which reads who it is from the environment it inherits.
+        let agy_env = delegating
+            .filter(|_| self.model == Backend::Agy)
+            .map(|worker| worker_env(self.model, worker))
+            .unwrap_or_default();
         let mut command = CommandWrap::with_new(&backend.binary, |command| {
             command
                 .args(&args)
                 .current_dir(self.working_dir)
-                .env("PATH", self.child_path);
+                // Some CLIs (opencode) take their project from an inherited PWD over the real cwd.
+                .env("PWD", self.working_dir);
+            for (key, value) in &agy_env {
+                command.env(key, value);
+            }
+            command.env("PATH", self.child_path);
             if let (Some(account), Some(var)) =
                 (self.account, crate::accounts::home_var(self.model))
             {
@@ -435,14 +526,18 @@ impl Run<'_> {
                 let sessions = observed::codex_sessions_dir()?;
                 observed::codex_latest_for(&sessions, thread).map(|(_, reading)| reading)
             }
-            Backend::Agy => None,
+            Backend::Agy | Backend::Opencode => None,
         }
     }
 }
 
 /// The environment a worker's own Santaro server runs with.
-fn worker_env(worker: &WorkerLink) -> Vec<(String, String)> {
-    let mut env = vec![("SANTARO_WORKER_TASK".to_string(), worker.task_id.clone())];
+fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("SANTARO_WORKER_TASK".to_string(), worker.task_id.clone()),
+        ("SANTARO_DEPTH".into(), worker.depth.to_string()),
+        ("SANTARO_PARENT_BACKEND".into(), model.name().into()),
+    ];
     if let Some(id) = &worker.orchestrator_id {
         env.push(("SANTARO_ORCHESTRATOR_ID".into(), id.clone()));
     }
@@ -469,7 +564,7 @@ fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
         return;
     };
     let exe = exe.to_string_lossy().into_owned();
-    let env = worker_env(worker);
+    let env = worker_env(model, worker);
     match model {
         Backend::Claude => {
             let env: serde_json::Map<String, Value> = env
@@ -502,7 +597,7 @@ fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
             let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
             args.splice(at..at, extra);
         }
-        Backend::Agy => {}
+        Backend::Agy | Backend::Opencode => {}
     }
 }
 
@@ -522,6 +617,8 @@ struct StdoutInspector {
     observed: Option<Observed>,
     thread_id: Option<String>,
     stderr_tail: String,
+    /// opencode streams a reply as text parts; the last message's parts are the answer.
+    opencode_message: Option<String>,
 }
 
 impl StdoutInspector {
@@ -663,6 +760,18 @@ impl StdoutInspector {
                     self.has_denied_actions = true;
                 }
             }
+            Backend::Opencode if record["type"].as_str() == Some("text") => {
+                let part = &record["part"];
+                let message = part["messageID"].as_str().map(str::to_string);
+                if message != self.opencode_message || self.final_answer.is_none() {
+                    self.opencode_message = message;
+                    self.final_answer = Some(String::new());
+                }
+                if let (Some(answer), Some(text)) = (&mut self.final_answer, part["text"].as_str())
+                {
+                    answer.push_str(text);
+                }
+            }
             Backend::Codex
                 if record["type"].as_str() == Some("item.completed")
                     && record["item"]["type"].as_str() == Some("agent_message") =>
@@ -711,6 +820,10 @@ fn is_quota_event(model: Backend, record: &Value) -> bool {
             }
             _ => false,
         },
+        Backend::Opencode => {
+            record["type"].as_str() == Some("error")
+                && QUOTA_MESSAGE.is_match(record.to_string().as_bytes())
+        }
     }
 }
 
@@ -759,6 +872,34 @@ fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opencode_answer_is_the_last_messages_text() {
+        let mut inspector = StdoutInspector::default();
+        let stream = concat!(
+            r#"{"type":"text","part":{"messageID":"m1","text":"Looking at the file."}}"#,
+            "\n",
+            r#"{"type":"step_finish","part":{"tokens":{"input":10,"output":2}}}"#,
+            "\n",
+            r#"{"type":"text","part":{"messageID":"m2","text":"Done.\n"}}"#,
+            "\n",
+            r#"{"type":"text","part":{"messageID":"m2","text":"SANTARO_STATUS: COMPLETE"}}"#,
+            "\n",
+        );
+        assert!(!inspector.push(Backend::Opencode, stream.as_bytes()));
+        assert_eq!(
+            inspector.final_answer.as_deref(),
+            Some("Done.\nSANTARO_STATUS: COMPLETE")
+        );
+        assert_eq!(
+            classify_completion(inspector.final_answer.as_deref(), false),
+            None
+        );
+        assert!(is_quota_event(
+            Backend::Opencode,
+            &serde_json::json!({"type":"error","error":{"message":"429 rate limit"}})
+        ));
+    }
+
     use super::*;
 
     #[test]

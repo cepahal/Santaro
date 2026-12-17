@@ -63,7 +63,7 @@ pub struct TaskStatus {
     pub confirmation: Option<Confirmation>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Confirmation {
     pub code: String,
     pub model: Backend,
@@ -241,6 +241,10 @@ impl Db {
             )?;
             tx.pragma_update(None, "user_version", 3)?;
         }
+        if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))? < 4 {
+            tx.execute_batch(crate::claims::SCHEMA)?;
+            tx.pragma_update(None, "user_version", 4)?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO settings VALUES (1, ?1)",
             [initially_enabled],
@@ -264,7 +268,13 @@ impl Db {
              ) THEN NULL ELSE 'Router restarted. Checkpoints are available for recovery.' END
              WHERE status IN ('queued', 'running')",
                 [time],
+            )?; // No router is alive, so no claim has an owner left to renew it.
+            tx.execute(
+                "INSERT INTO claim_events (at, task_id, event, detail)
+                 SELECT ?1, task_id, 'claim.expired', 'Router restarted' FROM claims GROUP BY task_id",
+                [time],
             )?;
+            tx.execute("DELETE FROM claims", [])?;
         }
         tx.commit()?;
         Ok(Self {
@@ -274,7 +284,7 @@ impl Db {
         })
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
             .map_err(|_| anyhow::anyhow!("database lock poisoned"))
@@ -620,6 +630,24 @@ impl Db {
         Ok(())
     }
 
+    /// Settles a `conflict` task once its changes were merged or dropped.
+    pub fn resolve_conflict(&self, id: &str, status: &str, reason: Option<&str>) -> Result<bool> {
+        Ok(self.connection()?.execute(
+            "UPDATE tasks SET status = ?2, reason = ?3 WHERE id = ?1 AND status = 'conflict'",
+            params![id, status, reason],
+        )? > 0)
+    }
+
+    pub fn task_dir(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection()?
+            .query_row("SELECT working_dir FROM tasks WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
     /// Moves a live task between `running` and `queued` (waiting on overlapping work).
     pub fn set_task_status(&self, id: &str, status: &str) -> Result<()> {
         self.connection()?.execute(
@@ -896,11 +924,8 @@ fn backfill_tokens(connection: &Connection, time: i64) -> rusqlite::Result<()> {
     let mut rows = query.query([time - WEEK])?;
     while let Some(row) = rows.next()? {
         let model: String = row.get(1)?;
-        let model = match model.as_str() {
-            "agy" => Backend::Agy,
-            "claude" => Backend::Claude,
-            "codex" => Backend::Codex,
-            _ => continue,
+        let Some(model) = Backend::parse(&model) else {
+            continue;
         };
         let output: Vec<u8> = row.get(2)?;
         let mut counter = TokenCounter::default();

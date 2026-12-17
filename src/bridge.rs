@@ -186,6 +186,19 @@ async fn respond(
                 Ok(Ok(body)) => (StatusCode::OK, body),
                 _ => (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
             }
+        } else if path == "/v1/claims" {
+            match tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let connection = rusqlite::Connection::open_with_flags(
+                    database,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                Ok(serde_json::to_vec(&Db::claims_snapshot(&connection, 100)?)?)
+            })
+            .await
+            {
+                Ok(Ok(body)) => (StatusCode::OK, body),
+                _ => (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+            }
         } else if matches!(path, "/v1/events" | "/v1/usage") {
             let after = uri
                 .query()

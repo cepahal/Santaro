@@ -140,7 +140,7 @@ pub fn santaro(http: Option<Http>, state_dir: &Path) -> Result<Service> {
         launch: None,
         info: serde_json::json!({
             "stateDir": state_dir,
-            "routes": { "events": "/v1/events", "usage": "/v1/usage", "tasks": "/v1/tasks" },
+            "routes": { "events": "/v1/events", "usage": "/v1/usage", "tasks": "/v1/tasks", "claims": "/v1/claims" },
         }),
     })
 }

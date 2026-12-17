@@ -1,6 +1,7 @@
 mod accounts;
 mod baton_app;
 mod bridge;
+mod claims;
 mod classifier;
 mod config;
 mod db;
@@ -11,6 +12,7 @@ mod observed;
 mod router;
 mod runner;
 mod token_usage;
+mod workspace;
 
 use config::{Backend, Config};
 use rmcp::{
@@ -72,6 +74,32 @@ const LIVE: [&str; 2] = ["running", "queued"];
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ClaimsRequest {
+    /// How many recent claim events to include, 0 to 200. Default 30.
+    events: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum IntegrateMode {
+    /// Try the saved patch again; it merges only if it now applies cleanly.
+    Retry,
+    /// Merge it with git's three-way merge, leaving conflict markers to resolve by hand.
+    ThreeWay,
+    /// Drop the run's changes and its worktree.
+    Discard,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IntegrateRequest {
+    /// A task whose status is `conflict`.
+    task_id: String,
+    mode: IntegrateMode,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ToggleRequest {
     enabled: bool,
 }
@@ -108,7 +136,7 @@ impl Server {
         }
         self.check_baton(request.baton.get_or_insert_with(Default::default))?;
         let job = match self.router.start(request).await.map_err(internal)? {
-            Start::Accepted(job) => job,
+            Start::Accepted(job) => *job,
             Start::Confirmation(confirmation) => {
                 return value(json!({
                     "status": "confirmation_required", "confirmation": confirmation,
@@ -429,6 +457,36 @@ impl Server {
     }
 
     #[tool(
+        description = "Show live file claims (write, read and intent leases, and which runs work in isolated worktrees) and recent claim events: grants, overlaps, merges and conflicts. Use it to plan subtasks that do not collide."
+    )]
+    async fn list_claims(
+        &self,
+        Parameters(request): Parameters<ClaimsRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        value(
+            self.router
+                .db
+                .claims_json(request.events.unwrap_or(30).min(200))
+                .map_err(internal)?,
+        )
+    }
+
+    #[tool(
+        description = "Recover a task whose status is `conflict` (its isolated changes no longer applied to the shared tree): retry the merge, merge three-way with conflict markers to fix, or discard the changes."
+    )]
+    async fn integrate_task(
+        &self,
+        Parameters(request): Parameters<IntegrateRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let router = self.router.clone();
+        tokio::task::spawn_blocking(move || integrate(&router, &request.task_id, request.mode))
+            .await
+            .map_err(internal)?
+            .map_err(internal)
+            .and_then(value)
+    }
+
+    #[tool(
         description = "Pause or resume new routing and automatic failover across server restarts."
     )]
     async fn toggle_router(
@@ -507,7 +565,12 @@ impl Server {
                 "background_commands), and read its summary. If a delegated run reports ",
                 "PERMISSION_DENIED for commands, run those commands with run_local and continue. Start ",
                 "independent tasks with async_mode=true, list the files each will edit in `files` ",
-                "(set read_only for research), and let Santaro queue overlapping ones. Wait with ",
+                "(set read_only for research), the files it only reads in `reads`, and files it may ",
+                "touch later in `intents`. Santaro leases those claims and runs overlapping writers at ",
+                "the same time in isolated git worktrees, merging each back when it finishes; a task ",
+                "whose merge fails ends as `conflict`, which you settle with integrate_task. Check ",
+                "list_claims to plan subtasks that do not collide. Workers can delegate further: up to ",
+                "three layers, the last being the local Qwen model (preferred_model=\"opencode\"). Wait with ",
                 "wait_for_tasks, not by polling get_task_status, and keep waiting while work remains. ",
                 "Cancel tasks that stall or go wrong with cancel_task. If confirmation is required and ",
                 "a spillover backend is offered, re-route to the first spillover without asking; ask me ",
@@ -572,6 +635,91 @@ impl ServerHandler for Server {
     }
 }
 
+/// integrate_task: settles a conflict from its saved patch and worktree.
+fn integrate(router: &Router, id: &str, mode: IntegrateMode) -> anyhow::Result<serde_json::Value> {
+    let Some(task) = router.db.status(id)? else {
+        return Ok(json!({ "status": "not_found", "task_id": id }));
+    };
+    if task.status != "conflict" {
+        return Ok(json!({ "result": "not_in_conflict", "status": task.status }));
+    }
+    let state = router.config().state_dir()?;
+    let patch_file = state.join("patches").join(format!("{id}.patch"));
+    let tree = state.join("workspaces").join(id);
+    let path = &router.child_path;
+    let dir = router
+        .db
+        .task_dir(id)?
+        .ok_or_else(|| anyhow::anyhow!("task has no working directory"))?;
+    let root = workspace::repo_root(std::path::Path::new(&dir), path)
+        .ok_or_else(|| anyhow::anyhow!("{dir} is no longer a git repository"))?;
+    let cleanup = || {
+        let mut command = std::process::Command::new("git");
+        command
+            .args(["worktree", "remove", "--force"])
+            .arg(&tree)
+            .current_dir(&root)
+            .env("PATH", path);
+        if !command.output().is_ok_and(|out| out.status.success()) {
+            let _ = std::fs::remove_dir_all(&tree);
+        }
+    };
+    if mode == IntegrateMode::Discard {
+        cleanup();
+        router
+            .db
+            .resolve_conflict(id, "failed", Some("Conflicting changes were discarded"))?;
+        router
+            .db
+            .claim_event(id, "integration.rejected", &[], Some("discarded"))?;
+        return Ok(json!({ "result": "discarded" }));
+    }
+    let patch = std::fs::read(&patch_file)?;
+    let _guard = router.db.lock_admission()?;
+    if mode == IntegrateMode::ThreeWay {
+        anyhow::ensure!(
+            tree.is_dir(),
+            "the run's worktree is gone; retry or discard instead"
+        );
+        let files = workspace::patch_files(&tree, path)?;
+        let conflicted = workspace::merge_files(&root, &tree, &files, path)?;
+        cleanup();
+        let reason = (!conflicted.is_empty()).then(|| {
+            format!(
+                "Merged three-way; resolve the conflict markers in {}",
+                conflicted.join(", ")
+            )
+        });
+        router
+            .db
+            .resolve_conflict(id, "completed", reason.as_deref())?;
+        router.db.claim_event(
+            id,
+            "integration.completed",
+            &[],
+            reason.as_deref().or(Some("three-way merge")),
+        )?;
+        return Ok(if conflicted.is_empty() {
+            json!({ "result": "merged", "files": files })
+        } else {
+            json!({ "result": "merged_with_conflict_markers", "files": files, "conflicted": conflicted })
+        });
+    }
+    match workspace::integrate(&root, &patch, false, path)? {
+        workspace::Integration::Applied => {
+            cleanup();
+            router.db.resolve_conflict(id, "completed", None)?;
+            router
+                .db
+                .claim_event(id, "integration.completed", &[], Some("after conflict"))?;
+            Ok(json!({ "result": "merged" }))
+        }
+        workspace::Integration::Conflict(details) => {
+            Ok(json!({ "result": "still_conflicting", "details": details }))
+        }
+    }
+}
+
 fn runner(router: &Router) -> local::Local<'_> {
     local::Local {
         db: &router.db,
@@ -600,12 +748,113 @@ fn internal(error: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error("Router operation failed. Check the server log.", None)
 }
 
+/// `santaro-router delegate`: route one task from a shell and print its digest. agy uses this,
+/// since it cannot be given Santaro's MCP tools per run.
+async fn delegate(args: &[String]) -> anyhow::Result<()> {
+    let mut dir = None;
+    let mut prompt_file = None;
+    let mut model = None;
+    let (mut files, mut reads, mut intents) = (Vec::new(), Vec::new(), Vec::new());
+    let mut read_only = false;
+    let mut title = None;
+    let list = |value: &str| -> Vec<String> {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut items = args.iter();
+    while let Some(flag) = items.next() {
+        let mut next = || {
+            items
+                .next()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--dir" => dir = Some(std::path::PathBuf::from(next()?)),
+            "--prompt-file" => prompt_file = Some(next()?),
+            "--model" => {
+                let name = next()?;
+                model = Some(
+                    Backend::parse(&name).ok_or_else(|| anyhow::anyhow!("unknown model {name}"))?,
+                );
+            }
+            "--files" => files = list(&next()?),
+            "--reads" => reads = list(&next()?),
+            "--intents" => intents = list(&next()?),
+            "--title" => title = Some(next()?),
+            "--read-only" => read_only = true,
+            other => anyhow::bail!("unknown option {other}"),
+        }
+    }
+    let dir = dir.ok_or_else(|| anyhow::anyhow!("--dir is required"))?;
+    anyhow::ensure!(
+        dir.is_absolute() && dir.is_dir(),
+        "--dir must be an existing absolute directory"
+    );
+    let prompt = std::fs::read_to_string(
+        prompt_file.ok_or_else(|| anyhow::anyhow!("--prompt-file is required"))?,
+    )?;
+    anyhow::ensure!(
+        !prompt.trim().is_empty() && !prompt.contains('\0'),
+        "the prompt file is empty"
+    );
+    let router = Arc::new(Router::new(Config::load()?)?);
+    let worker = std::env::var("SANTARO_WORKER_TASK")
+        .ok()
+        .filter(|id| id.parse::<uuid::Uuid>().is_ok());
+    let request = RouteRequest {
+        prompt,
+        working_dir: dir,
+        task_hint: None,
+        preferred_model: model,
+        force_override: false,
+        async_mode: false,
+        baton: Some(router::BatonContext {
+            orchestrator_id: std::env::var("SANTARO_ORCHESTRATOR_ID")
+                .ok()
+                .filter(|id| id.parse::<uuid::Uuid>().is_ok()),
+            depends_on: worker.into_iter().collect(),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.chars().take(120).collect()),
+            domain: None,
+            depth: None,
+        }),
+        files,
+        reads,
+        intents,
+        read_only,
+    };
+    let output = match router.start(request).await? {
+        Start::Accepted(job) => {
+            let (sender, _receiver) = watch::channel(None);
+            let status = router.run(*job, sender, CancellationToken::new()).await?;
+            serde_json::to_value(digest::task(&status))?
+        }
+        Start::Confirmation(confirmation) => {
+            json!({ "status": "confirmation_required", "confirmation": confirmation })
+        }
+        Start::Disabled => json!({ "status": "disabled" }),
+        Start::Unavailable => json!({ "status": "unavailable" }),
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("delegate") {
+        return delegate(&args[1..]).await;
+    }
     let config = Config::load()?;
     let directory = config.state_dir()?;
     let router = Arc::new(Router::new(config)?);

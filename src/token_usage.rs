@@ -35,7 +35,9 @@ impl TokenCounter {
             && let Some(tokens) = tokens(model, &record)
         {
             self.total = Some(match model {
-                Backend::Codex => self.total.unwrap_or(0).saturating_add(tokens),
+                Backend::Codex | Backend::Opencode => {
+                    self.total.unwrap_or(0).saturating_add(tokens)
+                }
                 Backend::Agy | Backend::Claude => tokens,
             });
         }
@@ -67,6 +69,16 @@ fn tokens(model: Backend, record: &Value) -> Option<u64> {
         }
         Backend::Agy if record["event"] == "result" => {
             record["result"]["usage"]["total_tokens"].as_u64()
+        }
+        // One step_finish per model call; each counts the context it read.
+        Backend::Opencode if kind == Some("step_finish") => {
+            let usage = &record["part"]["tokens"];
+            Some(
+                usage["input"]
+                    .as_u64()?
+                    .saturating_add(usage["output"].as_u64().unwrap_or(0))
+                    .saturating_add(usage["reasoning"].as_u64().unwrap_or(0)),
+            )
         }
         _ => None,
     }
@@ -110,6 +122,16 @@ mod tests {
                 })
             ),
             Some(240)
+        );
+        assert_eq!(
+            tokens(
+                Backend::Opencode,
+                &serde_json::json!({
+                    "type": "step_finish",
+                    "part": { "tokens": { "total": 13017, "input": 12986, "output": 31, "reasoning": 0 } }
+                })
+            ),
+            Some(13017)
         );
         assert_eq!(
             tokens(Backend::Claude, &serde_json::json!({"type":"assistant"})),

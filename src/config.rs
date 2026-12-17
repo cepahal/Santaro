@@ -9,17 +9,29 @@ pub enum Backend {
     Codex,
     Agy,
     Claude,
+    /// opencode running a local model (Qwen3.6 35B-A3B served by Magnitude).
+    Opencode,
 }
 
 impl Backend {
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Agy, Self::Claude];
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Agy, Self::Claude, Self::Opencode];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::Claude => "claude",
+            Self::Opencode => "opencode",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|model| model.name() == name)
+    }
+
+    /// A local model: free to run, so never quota-gated or penalized.
+    pub const fn is_local(self) -> bool {
+        matches!(self, Self::Opencode)
     }
 }
 
@@ -78,8 +90,13 @@ pub struct Routing {
     pub failure_backoff_seconds: u64,
     pub quota_backoff_seconds: u64,
     pub output_bytes_per_stream: usize,
-    /// Give delegated Codex and Claude runs Santaro tools so they can hand subtasks to agy or the local model.
+    /// Give delegated runs Santaro tools so they can hand subtasks to other backends.
     pub worker_delegation: bool,
+    /// Delegation layers below the orchestrator, 1 to 3. With 3, a layer-1 CLI can route to
+    /// another CLI, which can route to the local model (opencode), which routes nowhere.
+    pub max_depth: u8,
+    /// Seconds a file claim lives without a heartbeat. A crashed run's claims expire after this.
+    pub claim_lease_seconds: u64,
 }
 
 impl Default for Routing {
@@ -94,6 +111,8 @@ impl Default for Routing {
             quota_backoff_seconds: 18_000,
             output_bytes_per_stream: 65_536,
             worker_delegation: true,
+            max_depth: 3,
+            claim_lease_seconds: 90,
         }
     }
 }
@@ -124,6 +143,9 @@ pub struct Backends {
     pub codex: BackendConfig,
     pub agy: BackendConfig,
     pub claude: BackendConfig,
+    /// Optional: opencode with a local model, e.g. Qwen3.6 35B-A3B through Magnitude.
+    #[serde(default)]
+    pub opencode: Option<BackendConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -207,7 +229,20 @@ impl Config {
             Backend::Codex => &self.backends.codex,
             Backend::Agy => &self.backends.agy,
             Backend::Claude => &self.backends.claude,
+            Backend::Opencode => self
+                .backends
+                .opencode
+                .as_ref()
+                .unwrap_or(&self.backends.claude),
         }
+    }
+
+    /// The backends this config sets up. Routing only ever picks from these.
+    pub fn models(&self) -> Vec<Backend> {
+        Backend::ALL
+            .into_iter()
+            .filter(|model| *model != Backend::Opencode || self.backends.opencode.is_some())
+            .collect()
     }
 
     pub fn state_dir(&self) -> Result<PathBuf> {
@@ -235,11 +270,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        for backend in [
-            &self.backends.codex,
-            &self.backends.agy,
-            &self.backends.claude,
-        ] {
+        for backend in self.models().into_iter().map(|model| self.backend(model)) {
             let mut names = std::collections::HashSet::new();
             for account in &backend.accounts {
                 ensure!(
@@ -255,6 +286,18 @@ impl Config {
         ensure!(
             self.backends.agy.accounts.is_empty(),
             "agy has no per-account home folder; remove its accounts"
+        );
+        ensure!(
+            self.backends
+                .opencode
+                .as_ref()
+                .is_none_or(|backend| backend.accounts.is_empty()),
+            "opencode runs a local model and takes no accounts"
+        );
+        ensure!(
+            (1..=3).contains(&self.routing.max_depth)
+                && (15..=3600).contains(&self.routing.claim_lease_seconds),
+            "max_depth must be 1 to 3 and claim_lease_seconds 15 to 3600"
         );
         let routing = &self.routing;
         ensure!(
@@ -297,7 +340,7 @@ impl Config {
             "extra_path entries must be absolute"
         );
         self.child_path()?;
-        for model in Backend::ALL {
+        for model in self.models() {
             let backend = self.backend(model);
             let name = model.name();
             ensure!(

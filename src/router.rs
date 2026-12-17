@@ -1,8 +1,10 @@
 use crate::{
+    claims,
     classifier::{Category, Classifier},
     config::{Backend, Config},
     db::{Confirmation, Db, TaskStatus, Usage, now},
     runner::{Outcome, Progress, Run, WorkerLink},
+    workspace,
 };
 use anyhow::{Result, anyhow};
 use rmcp::schemars::{self, JsonSchema};
@@ -38,11 +40,18 @@ pub struct RouteRequest {
     pub async_mode: bool,
     /// Baton labels and relationships for this delegated run.
     pub baton: Option<BatonContext>,
-    /// Paths (relative to working_dir) this task will edit. Tasks in the same working_dir whose
-    /// paths overlap run one after another; disjoint ones run at the same time. Leave empty for
-    /// work that may touch anything: it then runs alone in its working_dir.
+    /// Paths (relative to working_dir) this task will edit: write claims. Disjoint writers share
+    /// the directory; a writer that overlaps another runs at the same time in an isolated git
+    /// worktree and is merged back when done (outside git it waits instead). Leave empty for
+    /// work that may touch anything: it then claims the whole working_dir.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Paths this task reads and relies on: shared read claims. A writer of these runs isolated.
+    #[serde(default)]
+    pub reads: Vec<String>,
+    /// Paths this task may touch later: soft intents. They never block; overlaps are reported.
+    #[serde(default)]
+    pub intents: Vec<String>,
     /// The task only reads (research, review, questions) and never conflicts with other tasks.
     #[serde(default)]
     pub read_only: bool,
@@ -60,6 +69,10 @@ pub struct BatonContext {
     pub title: Option<String>,
     /// Work area for the session's domain tag.
     pub domain: Option<WorkDomain>,
+    /// Delegation layer, set by Santaro: 1 for the orchestrator's own tasks.
+    #[serde(default, skip_deserializing)]
+    #[schemars(skip)]
+    pub depth: Option<u8>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -81,49 +94,19 @@ pub struct Router {
     codex_checked: Mutex<Option<Instant>>,
     /// Cancellation for every task this process is running.
     pub active: Mutex<HashMap<String, CancellationToken>>,
-    /// Admitted tasks in arrival order, for overlap scheduling.
-    claims: Mutex<Vec<Claim>>,
+    /// Woken when a task here releases its claims, so waiting tasks look again at once.
     claims_changed: Notify,
-    /// Backends this router never picks: a worker's own router only reaches agy.
+    /// This router's delegation layer: 0 for the orchestrator's, n for a layer-n worker's.
+    pub depth: u8,
+    /// Backends this router never picks: a worker routes to other CLIs, the last layer to opencode.
     excluded: Vec<Backend>,
     /// Per orchestrator, routed tasks that finished since its last run_local.
     unverified: Mutex<HashMap<String, Vec<String>>>,
     accounts: crate::accounts::Accounts,
 }
 
-struct Claim {
-    task_id: String,
-    dir: String,
-    files: Vec<String>,
-    read_only: bool,
-    depends_on: Vec<String>,
-}
-
-fn normalize(path: &str) -> String {
-    let path = path.replace('\\', "/").to_lowercase();
-    path.trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string()
-}
-
-impl Claim {
-    fn conflicts(&self, other: &Claim) -> bool {
-        if self.dir != other.dir || self.read_only || other.read_only {
-            return false;
-        }
-        if self.files.is_empty() || other.files.is_empty() {
-            return true;
-        }
-        self.files.iter().any(|a| {
-            other.files.iter().any(|b| {
-                a == b || b.starts_with(&format!("{a}/")) || a.starts_with(&format!("{b}/"))
-            })
-        })
-    }
-}
-
 pub enum Start {
-    Accepted(Job),
+    Accepted(Box<Job>),
     Confirmation(Confirmation),
     Disabled,
     Unavailable,
@@ -136,6 +119,8 @@ pub struct Job {
     category: Category,
     model: Backend,
     attempt: i64,
+    /// The claim decision taken on arrival, so overlapping tasks keep their arrival order.
+    admission: Option<claims::Decision>,
 }
 
 enum Selection {
@@ -157,6 +142,14 @@ impl Router {
     pub fn new(config: Config) -> Result<Self> {
         let classifier = Classifier::new(&config.classifier)?;
         let child_path = config.child_path()?;
+        let depth = std::env::var("SANTARO_DEPTH")
+            .ok()
+            .and_then(|depth| depth.parse::<u8>().ok())
+            .unwrap_or(u8::from(std::env::var_os("SANTARO_WORKER_TASK").is_some()));
+        let parent = std::env::var("SANTARO_PARENT_BACKEND")
+            .ok()
+            .and_then(|name| Backend::parse(&name));
+        let excluded = excluded(depth, config.routing.max_depth, parent);
         let db = Db::open(
             &config.state_dir()?,
             config.routing.initially_enabled,
@@ -169,13 +162,9 @@ impl Router {
             child_path,
             codex_checked: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
-            claims: Mutex::new(Vec::new()),
             claims_changed: Notify::new(),
-            excluded: if std::env::var_os("SANTARO_WORKER_TASK").is_some() {
-                vec![Backend::Codex, Backend::Claude]
-            } else {
-                Vec::new()
-            },
+            depth,
+            excluded,
             unverified: Mutex::new(HashMap::new()),
             accounts: Default::default(),
         })
@@ -236,7 +225,8 @@ impl Router {
         if self.config.backends.codex.accounts.is_empty() {
             self.refresh_codex_reading();
         }
-        Backend::ALL
+        self.config
+            .models()
             .into_iter()
             .map(|model| {
                 let config = self.config.backend(model);
@@ -321,7 +311,8 @@ impl Router {
         self.db.usage(model, config, time)
     }
 
-    pub async fn start(&self, request: RouteRequest) -> Result<Start> {
+    pub async fn start(&self, mut request: RouteRequest) -> Result<Start> {
+        request.baton.get_or_insert_with(Default::default).depth = Some(self.depth + 1);
         if !self.db.enabled()? {
             return Ok(Start::Disabled);
         }
@@ -345,15 +336,27 @@ impl Router {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let attempt = self.reserve(&id, category, model, &request.prompt, time, &request)?;
-        self.claim(&id, &request);
-        Ok(Start::Accepted(Job {
+        // Claim under the same admission lock, in arrival order. A task that depends on
+        // unfinished work claims later, once that work is done.
+        let admission = if self.waiting_on_dependency(&request)?.is_none() {
+            Some(self.db.claim(
+                &id,
+                &Self::claim_request(&request),
+                self.can_isolate(&request),
+                self.config.routing.claim_lease_seconds,
+            )?)
+        } else {
+            None
+        };
+        Ok(Start::Accepted(Box::new(Job {
+            admission,
             id,
             background: request.async_mode,
             request,
             category,
             model,
             attempt,
-        }))
+        })))
     }
 
     fn select(
@@ -374,11 +377,14 @@ impl Router {
             Category::ComplexBugfixOrDebugging => Some(Backend::Claude),
             Category::General => None,
         };
-        let priority = |model| {
+        let priority = |model: Backend| {
             if Some(model) == preferred {
                 0
             } else if Some(model) == affinity {
                 1
+            } else if model.is_local() {
+                // A small local model only takes work it is asked for, or when nothing else can.
+                4
             } else if model == Backend::Claude {
                 3
             } else {
@@ -465,7 +471,7 @@ impl Router {
 
     pub async fn run(
         &self,
-        job: Job,
+        mut job: Job,
         progress: watch::Sender<Option<Progress>>,
         cancel: CancellationToken,
     ) -> Result<TaskStatus> {
@@ -476,8 +482,10 @@ impl Router {
             .as_ref()
             .and_then(|baton| baton.orchestrator_id.clone());
         self.track(&id, &cancel);
+        let heartbeat = CancellationToken::new();
         let result = async {
-            if !self.admit(&id, &cancel).await? {
+            let first = job.admission.take();
+            let Some(place) = self.admit(&id, &job.request, first, &cancel).await? else {
                 self.db.cancel_unstarted(job.attempt)?;
                 return self.db.finish_task(
                     &id,
@@ -485,10 +493,25 @@ impl Router {
                     Some("Request cancelled while queued"),
                     None,
                 );
-            }
-            self.run_attempts(job, &progress, &cancel).await
+            };
+            self.keep_alive(&id, &heartbeat);
+            let finish = self.run_attempts(job, &place, &progress, &cancel).await?;
+            let finish = match &place {
+                Place::Isolated(workspace) => {
+                    self.merge_back(&id, workspace, finish, &cancel).await?
+                }
+                Place::Shared => finish,
+            };
+            self.db.finish_task(
+                &id,
+                &finish.status,
+                finish.reason.as_deref(),
+                finish.gate.as_ref(),
+            )?;
+            Ok(())
         }
         .await;
+        heartbeat.cancel();
         if let Err(error) = result {
             tracing::error!(%error, task_id = %id, "Task execution failed");
             self.db.fail_internal(&id)?;
@@ -539,76 +562,296 @@ impl Router {
             .unwrap_or_default()
     }
 
-    fn claim(&self, id: &str, request: &RouteRequest) {
-        let claim = Claim {
-            task_id: id.to_string(),
-            dir: normalize(&request.working_dir.to_string_lossy()),
-            files: request.files.iter().map(|f| normalize(f)).collect(),
-            read_only: request.read_only,
-            depends_on: request
-                .baton
-                .as_ref()
-                .map(|b| b.depends_on.clone())
-                .unwrap_or_default(),
+    /// The claims a request asks for, as absolute paths.
+    fn claim_request(request: &RouteRequest) -> claims::Request {
+        let dir = &request.working_dir;
+        let resolve = |paths: &[String]| -> Vec<String> {
+            paths
+                .iter()
+                .map(|path| claims::resolve(dir, path))
+                .collect()
         };
-        if let Ok(mut claims) = self.claims.lock() {
-            claims.push(claim);
+        let mut writes = if request.read_only {
+            Vec::new()
+        } else {
+            resolve(&request.files)
+        };
+        if writes.is_empty() && !request.read_only {
+            // Work that may touch anything claims the whole directory.
+            writes.push(claims::resolve(dir, "."));
+        }
+        claims::Request {
+            writes,
+            reads: resolve(&request.reads),
+            intents: resolve(&request.intents),
         }
     }
 
     fn release(&self, id: &str) {
         self.untrack(id);
-        if let Ok(mut claims) = self.claims.lock() {
-            claims.retain(|claim| claim.task_id != id);
+        if let Err(error) = self.db.release_claims(id) {
+            tracing::warn!(%error, task_id = %id, "Could not release claims; they will expire");
         }
         self.claims_changed.notify_waiters();
     }
 
-    /// Whether an earlier task it overlaps with, or a task it depends on, is still unfinished.
-    fn blocked(&self, id: &str) -> bool {
-        let Ok(claims) = self.claims.lock() else {
-            return false;
+    /// Renews the task's leases until `stop`, so only a crashed run's claims lapse.
+    fn keep_alive(&self, id: &str, stop: &CancellationToken) {
+        let lease = self.config.routing.claim_lease_seconds;
+        let Ok(state) = self.config.state_dir() else {
+            return;
         };
-        let Some(index) = claims.iter().position(|claim| claim.task_id == id) else {
-            return false;
-        };
-        let mine = &claims[index];
-        claims[..index]
-            .iter()
-            .any(|earlier| earlier.conflicts(mine))
-            || mine
-                .depends_on
-                .iter()
-                .any(|dependency| claims.iter().any(|claim| &claim.task_id == dependency))
+        let (id, stop) = (id.to_string(), stop.clone());
+        tokio::spawn(async move {
+            // A connection of its own: the router's may be busy with a long write.
+            let Ok(db) = Db::open(&state, true, None) else {
+                return;
+            };
+            let mut ticker = tokio::time::interval(Duration::from_secs((lease / 3).max(5)));
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(error) = db.renew_claims(&id, lease) {
+                            tracing::warn!(%error, task_id = %id, "Could not renew claims");
+                        }
+                    }
+                }
+            }
+        });
     }
 
-    /// Waits until the task may start. False when it was cancelled first.
-    async fn admit(&self, id: &str, cancel: &CancellationToken) -> Result<bool> {
+    /// Whether a task this one depends on is still unfinished.
+    fn waiting_on_dependency(&self, request: &RouteRequest) -> Result<Option<String>> {
+        let Some(baton) = &request.baton else {
+            return Ok(None);
+        };
+        for dependency in &baton.depends_on {
+            if self
+                .db
+                .status(dependency)?
+                .is_some_and(|task| matches!(task.status.as_str(), "running" | "queued"))
+            {
+                return Ok(Some(dependency.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn can_isolate(&self, request: &RouteRequest) -> bool {
+        !request.read_only && workspace::repo_root(&request.working_dir, &self.child_path).is_some()
+    }
+
+    /// Waits for dependencies, then claims the task's files. Returns where it runs,
+    /// or None when it was cancelled first.
+    async fn admit(
+        &self,
+        id: &str,
+        request: &RouteRequest,
+        mut first: Option<claims::Decision>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Place>> {
+        let wanted = Self::claim_request(request);
+        let lease = self.config.routing.claim_lease_seconds;
+        let can_isolate = self.can_isolate(request);
         let mut queued = false;
-        while self.blocked(id) {
-            if !queued {
-                self.db.set_task_status(id, "queued")?;
-                queued = true;
+        let mut logged = false;
+        let place = loop {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // The first decision was taken on arrival; later ones as claims are released.
+            let pending = match first.take() {
+                Some(decision) => Ok(decision),
+                None => match self.waiting_on_dependency(request)? {
+                    Some(dependency) => Err(format!("waiting for {dependency} to finish")),
+                    None => {
+                        let _guard = self.db.lock_admission()?;
+                        Ok(self.db.claim(id, &wanted, can_isolate, lease)?)
+                    }
+                },
+            };
+            let waiting = match pending {
+                Err(reason) => Some(reason),
+                Ok(decision) => {
+                    match decision {
+                        claims::Decision::Shared => break Place::Shared,
+                        claims::Decision::Isolate { holder, path } => {
+                            let parent = self.config.state_dir()?.join("workspaces");
+                            let dir = request.working_dir.clone();
+                            let child_path = self.child_path.clone();
+                            let task = id.to_string();
+                            let created = tokio::task::spawn_blocking(move || {
+                                workspace::create(&dir, &parent, &task, &child_path)
+                            })
+                            .await?;
+                            match created {
+                                Ok(workspace) => {
+                                    self.db.claim_event(
+                                        id,
+                                        "workspace.created",
+                                        &[path],
+                                        Some(&format!(
+                                            "{holder} holds an overlapping claim; working in {}",
+                                            workspace.run_dir.display()
+                                        )),
+                                    )?;
+                                    break Place::Isolated(workspace);
+                                }
+                                Err(error) => {
+                                    // Without a workspace it must not share the tree: give the
+                                    // claims back and wait like a non-git directory.
+                                    self.db.release_claims(id)?;
+                                    tracing::warn!(%error, task_id = %id, "Could not create a workspace");
+                                    Some(format!(
+                                        "{holder} holds {path}; isolation failed: {error}"
+                                    ))
+                                }
+                            }
+                        }
+                        claims::Decision::Wait { holder, path } => {
+                            Some(format!("{holder} holds {path}"))
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = waiting {
+                if !queued {
+                    self.db.set_task_status(id, "queued")?;
+                    queued = true;
+                }
+                if !logged {
+                    self.db
+                        .claim_event(id, "claim.waiting", &[], Some(&reason))?;
+                    logged = true;
+                }
             }
             let changed = self.claims_changed.notified();
             tokio::select! {
                 () = changed => {}
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                () = cancel.cancelled() => return Ok(false),
+                () = cancel.cancelled() => return Ok(None),
             }
-        }
+        };
         if queued {
             self.db.set_task_status(id, "running")?;
         }
-        Ok(!cancel.is_cancelled())
+        Ok(Some(place))
+    }
+
+    /// Merges an isolated run's changes into the shared tree, once no shared-tree claim
+    /// covers the files it changed. A patch that no longer applies becomes a `conflict`.
+    async fn merge_back(
+        &self,
+        id: &str,
+        workspace: &workspace::Workspace,
+        finish: Finish,
+        cancel: &CancellationToken,
+    ) -> Result<Finish> {
+        let path = self.child_path.clone();
+        let patch = workspace.capture(&path)?;
+        if patch.files.is_empty() {
+            workspace.remove(&path);
+            return Ok(finish);
+        }
+        let root = workspace.root.to_string_lossy().into_owned();
+        let changed: Vec<String> = patch
+            .files
+            .iter()
+            .map(|file| claims::resolve(std::path::Path::new(&root), file))
+            .collect();
+        let saved = self
+            .config
+            .state_dir()?
+            .join("patches")
+            .join(format!("{id}.patch"));
+        std::fs::create_dir_all(saved.parent().expect("patch file has a parent"))?;
+        std::fs::write(&saved, &patch.bytes)?;
+        self.db.claim_event(
+            id,
+            "patch.submitted",
+            &changed,
+            Some(&saved.to_string_lossy()),
+        )?;
+        if !matches!(finish.status.as_str(), "completed" | "incomplete") {
+            // A failed or cancelled run keeps its changes for recovery, out of the shared tree.
+            return Ok(Finish {
+                reason: Some(format!(
+                    "{} Partial changes were kept out of the shared tree: patch {}, worktree {}.",
+                    finish.reason.as_deref().unwrap_or(""),
+                    saved.display(),
+                    workspace.tree.display()
+                )),
+                ..finish
+            });
+        }
+        let mut announced = None::<String>;
+        loop {
+            let applied = {
+                let _guard = self.db.lock_admission()?;
+                match self.db.shared_holder(id, &changed)? {
+                    Some(holder) => Err(holder),
+                    None => Ok(workspace.integrate(&patch, &path)?),
+                }
+            };
+            match applied {
+                Ok(workspace::Integration::Applied) => {
+                    self.db
+                        .claim_event(id, "integration.completed", &changed, None)?;
+                    workspace.remove(&path);
+                    return Ok(finish);
+                }
+                Ok(workspace::Integration::Conflict(details)) => {
+                    let reason = format!(
+                        "CONFLICT: this run worked in an isolated worktree and its changes to {} no longer apply to the shared tree, which changed underneath it. Nothing was merged. Patch: {}. Worktree: {}. Resolve with integrate_task (mode three_way leaves conflict markers to fix, discard drops the changes), or re-route the work. git: {}",
+                        patch.files.join(", "),
+                        saved.display(),
+                        workspace.tree.display(),
+                        details.chars().take(600).collect::<String>()
+                    );
+                    self.db
+                        .claim_event(id, "conflict.detected", &changed, Some(&details))?;
+                    return Ok(Finish {
+                        status: "conflict".into(),
+                        reason: Some(reason),
+                        gate: None,
+                    });
+                }
+                Err(holder) => {
+                    // Log a wait once per holder, not on every retry.
+                    if announced.as_ref() != Some(&holder) {
+                        self.db.claim_event(
+                            id,
+                            "integration.waiting",
+                            &changed,
+                            Some(&format!("{holder} is still working on these files")),
+                        )?;
+                        announced = Some(holder);
+                    }
+                    let changed_signal = self.claims_changed.notified();
+                    tokio::select! {
+                        () = changed_signal => {}
+                        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        () = cancel.cancelled() => {
+                            return Ok(Finish {
+                                status: "failed".into(),
+                                reason: Some(format!("Request cancelled before merging; patch kept at {}", saved.display())),
+                                gate: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn run_attempts(
         &self,
         job: Job,
+        place: &Place,
         progress: &watch::Sender<Option<Progress>>,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Finish> {
         let Job {
             id,
             request,
@@ -622,23 +865,27 @@ impl Router {
         let mut remaining: Option<String> = None;
         let original_prompt = &request.prompt;
         let mut prompt = format!("{original_prompt}{STATUS_INSTRUCTION}");
-        // A worker's own router never offers this again, so delegation stays one level deep.
-        let worker =
-            (self.config.routing.worker_delegation && self.excluded.is_empty()).then(|| {
-                WorkerLink {
-                    task_id: id.clone(),
-                    orchestrator_id: request
-                        .baton
-                        .as_ref()
-                        .and_then(|b| b.orchestrator_id.clone()),
-                }
-            });
+        let (run_dir, isolated_from) = match place {
+            Place::Shared => (request.working_dir.clone(), None),
+            Place::Isolated(workspace) => (
+                workspace.run_dir.clone(),
+                Some(request.working_dir.as_path()),
+            ),
+        };
+        // Each layer's router hands the next layer fewer choices, down to the local model.
+        let worker = self.config.routing.worker_delegation.then(|| WorkerLink {
+            task_id: id.clone(),
+            orchestrator_id: request
+                .baton
+                .as_ref()
+                .and_then(|b| b.orchestrator_id.clone()),
+            depth: self.depth + 1,
+            max_depth: self.config.routing.max_depth,
+        });
         loop {
             if cancel.is_cancelled() {
                 self.db.cancel_unstarted(attempt)?;
-                return self
-                    .db
-                    .finish_task(&id, "failed", Some("Request cancelled"), None);
+                return Finish::done("failed", Some("Request cancelled"), None);
             }
             let account = self
                 .accounts
@@ -653,22 +900,21 @@ impl Router {
                 model,
                 attempt,
                 prompt: &prompt,
-                working_dir: &request.working_dir,
+                working_dir: &run_dir,
                 progress,
                 cancel,
                 worker: worker
                     .as_ref()
-                    .filter(|_| matches!(model, Backend::Codex | Backend::Claude)),
+                    .filter(|_| matches!(model, Backend::Codex | Backend::Claude | Backend::Agy)),
                 account,
+                isolated_from,
             }
             .execute()
             .await?;
             match outcome {
-                Outcome::Completed => return self.db.finish_task(&id, "completed", None, None),
+                Outcome::Completed => return Finish::done("completed", None, None),
                 Outcome::Cancelled => {
-                    return self
-                        .db
-                        .finish_task(&id, "failed", Some("Request cancelled"), None);
+                    return Finish::done("failed", Some("Request cancelled"), None);
                 }
                 // Another login of the same backend can take over a spent account's work.
                 Outcome::RateLimited
@@ -725,12 +971,7 @@ impl Router {
                     attempt = self.reserve(&id, category, model, &prompt, time, &request)?;
                 }
                 Selection::Disabled => {
-                    return self.db.finish_task(
-                        &id,
-                        status,
-                        Some("Router paused before failover"),
-                        None,
-                    );
+                    return Finish::done(status, Some("Router paused before failover"), None);
                 }
                 Selection::Unavailable => {
                     let reason = if remaining.is_some() {
@@ -753,17 +994,70 @@ impl Router {
                     } else {
                         "No eligible backends remain".to_string()
                     };
-                    return self.db.finish_task(&id, status, Some(&reason), None);
+                    return Finish::done(status, Some(&reason), None);
                 }
                 Selection::Confirmation(gate) => {
-                    return self.db.finish_task(
-                        &id,
-                        "confirmation_required",
-                        Some(&gate.message),
-                        Some(&gate),
-                    );
+                    return Finish::done("confirmation_required", Some(&gate.message), Some(&gate));
                 }
             }
         }
+    }
+}
+
+/// Where a task runs: in its shared working_dir, or an isolated worktree of it.
+enum Place {
+    Shared,
+    Isolated(workspace::Workspace),
+}
+
+/// How a task ended, recorded once any isolated changes have merged back.
+struct Finish {
+    status: String,
+    reason: Option<String>,
+    gate: Option<Confirmation>,
+}
+
+impl Finish {
+    fn done(status: &str, reason: Option<&str>, gate: Option<&Confirmation>) -> Result<Self> {
+        Ok(Self {
+            status: status.into(),
+            reason: reason.map(str::to_string),
+            gate: gate.cloned(),
+        })
+    }
+}
+
+/// Backends a router at `depth` never picks. The orchestrator (0) picks any; a worker routes
+/// to CLIs other than its own; the layer before the last reaches only the local model.
+fn excluded(depth: u8, max_depth: u8, parent: Option<Backend>) -> Vec<Backend> {
+    if depth == 0 {
+        return Vec::new();
+    }
+    if depth + 1 >= max_depth {
+        return Backend::ALL
+            .into_iter()
+            .filter(|model| !model.is_local())
+            .collect();
+    }
+    parent
+        .into_iter()
+        .filter(|model| !model.is_local())
+        .collect()
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn each_layer_narrows_the_next_ones_backends() {
+        assert!(excluded(0, 3, None).is_empty());
+        assert_eq!(excluded(1, 3, Some(Backend::Claude)), vec![Backend::Claude]);
+        assert_eq!(
+            excluded(2, 3, Some(Backend::Agy)),
+            vec![Backend::Codex, Backend::Agy, Backend::Claude]
+        );
+        // With two layers, the orchestrator's workers hand off to the local model only.
+        assert_eq!(excluded(1, 2, Some(Backend::Codex)).len(), 3);
     }
 }

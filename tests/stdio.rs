@@ -247,7 +247,7 @@ fn discovers_tools_and_prompt_and_enforces_weekly_gate() -> Result<()> {
         .iter()
         .map(|entry| entry["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 15);
     for tool in [
         "route_task",
         "run_local",
@@ -257,6 +257,8 @@ fn discovers_tools_and_prompt_and_enforces_weekly_gate() -> Result<()> {
         "get_usage_report",
         "calibrate_usage",
         "toggle_router",
+        "list_claims",
+        "integrate_task",
         "open_baton",
         "baton_sync_state",
         "baton_publish_session",
@@ -759,6 +761,62 @@ fn queues_overlapping_work_waits_without_polling_and_cancels() -> Result<()> {
             task.get("attempts").is_none(),
             "digests carry no raw output"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_writers_in_a_git_repo_run_together_in_a_worktree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src"))?;
+    std::fs::write(repo.join("src/app.ts"), "export {};\n")?;
+    let git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .status()?;
+        ensure!(status.success(), "git {args:?}");
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-qm", "init"])?;
+    let config = config(
+        dir.path(),
+        [Fixture::Long, Fixture::Long, Fixture::Long],
+        20,
+    )?;
+    let mut session = Session::start(&config)?;
+    let start = |session: &mut Session| -> Result<String> {
+        let mut request = args(&repo);
+        request["async_mode"] = true.into();
+        request["files"] = json!(["src/app.ts"]);
+        let response = session.tool("route_task", request)?;
+        assert_eq!(response["status"], "accepted", "{response}");
+        Ok(response["task_id"].as_str().unwrap().to_string())
+    };
+    let first = start(&mut session)?;
+    let second = start(&mut session)?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let a = session.tool("get_task_status", json!({"task_id": first}))?;
+        let b = session.tool("get_task_status", json!({"task_id": second}))?;
+        let claims = session.tool("list_claims", json!({}))?;
+        let isolated = claims["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["isolated"] == true);
+        if a["status"] == "running" && b["status"] == "running" && isolated {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "{a} {b} {claims}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    for id in [&first, &second] {
+        session.tool("cancel_task", json!({"task_id": id}))?;
     }
     Ok(())
 }

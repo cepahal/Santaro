@@ -43,7 +43,8 @@ since it can hold a token. On shutdown a tool clears `pid` and `http` but keeps
 Written by the router whenever it owns its state directory.
 `info.stateDir`, and `info.routes`: `/v1/events?after=<id>` (the run feed),
 `/v1/usage` (quota and token usage) and `/v1/tasks?under=<dir>&limit=<n>`
-(recent delegated tasks whose working directory is inside `dir`). All routes
+(recent delegated tasks whose working directory is inside `dir`) and `/v1/claims`
+(live file claims of delegated runs and recent claim events). All routes
 need `Authorization: Bearer <token>`.
 
 ### `keegan`
