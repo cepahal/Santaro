@@ -692,6 +692,20 @@ impl Router {
         });
     }
 
+    /// Why an OpenCode task must wait for a slot, if it must.
+    fn opencode_slot_busy(&self, request: &RouteRequest) -> Result<Option<String>> {
+        if request.preferred_model != Some(Backend::Opencode) {
+            return Ok(None);
+        }
+        let max = std::env::var("SANTARO_MAX_OPENCODE")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2);
+        let running = self.db.running_attempts(Backend::Opencode.name())?;
+        Ok((running >= max).then(|| format!("waiting for an OpenCode slot ({running}/{max} running)")))
+    }
+
     /// Whether a task this one depends on is still unfinished.
     fn waiting_on_dependency(&self, request: &RouteRequest) -> Result<Option<String>> {
         let Some(baton) = &request.baton else {
@@ -730,6 +744,23 @@ impl Router {
         let place = loop {
             if cancel.is_cancelled() {
                 return Ok(None);
+            }
+            // OpenCode runs the large local model: at most a few at once across every
+            // Santaro process (SANTARO_MAX_OPENCODE, default 2), so the machine stays usable.
+            if let Some(reason) = self.opencode_slot_busy(request)? {
+                if !queued {
+                    self.db.set_task_status(id, "queued")?;
+                    queued = true;
+                }
+                if !logged {
+                    self.db.claim_event(id, "claim.waiting", &[], Some(&reason))?;
+                    logged = true;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    () = cancel.cancelled() => return Ok(None),
+                }
+                continue;
             }
             // The first decision was taken on arrival; later ones as claims are released.
             let pending = match first.take() {

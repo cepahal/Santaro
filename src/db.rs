@@ -521,6 +521,18 @@ impl Db {
     }
 
     // Hold this across reading quotas and reserving the selected backend.
+    /// Attempts of `model` running in any Santaro process: they share this database.
+    /// Attempts whose task already finished (a crashed run) do not count.
+    pub fn running_attempts(&self, model: &str) -> Result<i64> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
+             WHERE a.model = ?1 AND a.status = 'running' AND t.status IN ('running', 'queued')",
+            [model],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn lock_admission(&self) -> Result<File> {
         exclusive_lock(&self.admission)
     }

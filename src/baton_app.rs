@@ -340,6 +340,9 @@ enum SessionAction {
     Domain,
     LocalDomain,
     RemoveSession,
+    AgentSelection,
+    /// A whitelisted local daemon route (Files map, shared compute, vault).
+    Local,
 }
 
 #[derive(Deserialize, JsonSchema)]
