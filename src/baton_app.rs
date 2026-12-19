@@ -4,6 +4,7 @@ use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock, MetaObject, Resource, ResourceContents},
     schemars::{self, JsonSchema},
+    service::{RequestContext, RoleServer},
     tool, tool_router,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ const MISSING_UI: &str = concat!(
 pub struct Baton {
     client: reqwest::Client,
     origin: String,
+    port: u16,
     html: String,
     daemon: Option<BatonDaemon>,
 }
@@ -167,9 +169,65 @@ impl Baton {
                 .timeout(Duration::from_secs(95))
                 .build()?,
             origin: format!("http://127.0.0.1:{port}"),
+            port,
             html,
             daemon: BatonDaemon::load(port, registered.as_ref())?,
         })
+    }
+
+    /// Opens Baton's sidebar for hosts that cannot render the MCP App: starts the daemon if
+    /// needed, then launches Baton's desktop window or the OS URL opener. Returns what happened.
+    pub async fn open_outside_app(&self) -> Result<String, String> {
+        let os = crate::hosts::Os::current();
+        if let Some(daemon) = &self.daemon {
+            daemon
+                .ensure_running()
+                .await
+                .map_err(|e| e.message.to_string())?;
+        } else if TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "Baton is not running on port {} and autostart is unavailable. Run `baton start`.",
+                self.port
+            ));
+        }
+        let url = format!("{}/?sidebar", self.origin);
+        // Test hook: `SANTARO_URL_OPENER=record:<file>` appends the URL to a file instead of
+        // launching anything, so tests never open a real window or browser.
+        if let Some(file) = env::var("SANTARO_URL_OPENER")
+            .ok()
+            .and_then(|v| v.strip_prefix("record:").map(PathBuf::from))
+        {
+            use std::io::Write;
+            return fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| writeln!(f, "{url}"))
+                .map(|()| format!("Opened the Baton sidebar at {url}."))
+                .map_err(|e| format!("recording opener failed: {e}"));
+        }
+        let desktop = crate::discovery::read("baton").and_then(|service| service.desktop);
+        if let Some(desktop) = desktop {
+            let launch = crate::hosts::desktop_invocation(&desktop.command, &desktop.args, &url);
+            match crate::hosts::spawn_detached(&launch, os) {
+                Ok(()) => return Ok(format!("Opened the Baton desktop sidebar at {url}.")),
+                Err(error) => {
+                    tracing::warn!(%error, "Baton desktop launcher failed; using the OS opener")
+                }
+            }
+        }
+        let launch = crate::hosts::opener(os, &url).map_err(|e| format!("{e:#}"))?;
+        match crate::hosts::spawn_detached(&launch, os) {
+            Ok(()) => Ok(format!(
+                "Opened the Baton sidebar in the default browser at {url}."
+            )),
+            Err(error) => Err(format!(
+                "Baton is running but the browser could not be opened ({error:#}). Open {url} manually."
+            )),
+        }
     }
 
     pub fn resource(&self) -> Resource {
@@ -343,8 +401,27 @@ struct HandoffRequest {
 #[tool_router(router = baton_tools)]
 impl Server {
     #[tool(description = "Open the interactive Baton dashboard for live sessions, notes, and handoffs.",
-        meta = metadata(json!({ "resourceUri": URI, "visibility": ["model"] })))]
-    async fn open_baton(&self) -> Result<CallToolResult, ErrorData> {
+        meta = metadata(json!({
+            "resourceUri": URI,
+            "visibility": ["model"],
+            "openai/ui": { "entrypoints": [{ "type": "global" }, { "type": "thread" }] }
+        })))]
+    async fn open_baton(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ui_capable = context.peer.peer_info().is_some_and(|info| {
+            serde_json::to_value(&info.capabilities)
+                .is_ok_and(|capabilities| crate::hosts::supports_apps(&capabilities))
+        });
+        if !ui_capable {
+            return Ok(match self.baton.open_outside_app().await {
+                Ok(message) => CallToolResult::success(vec![ContentBlock::text(message)]),
+                Err(message) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Could not open Baton: {message}"
+                ))]),
+            });
+        }
         let snapshot = self
             .baton_snapshot(Cursor::default())
             .await

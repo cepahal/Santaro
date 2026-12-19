@@ -7,7 +7,9 @@ mod config;
 mod db;
 mod digest;
 mod discovery;
+mod hosts;
 mod local;
+mod locate;
 mod observed;
 mod router;
 mod runner;
@@ -143,10 +145,8 @@ impl Server {
                 }));
             }
             Start::Disabled => return value(json!({ "status": "disabled" })),
-            Start::Unavailable => {
-                return value(json!({
-                    "status": "unavailable", "reason": "All backends are in cooldown or at their five-hour limit",
-                }));
+            Start::Unavailable(reason) => {
+                return value(json!({ "status": "unavailable", "reason": reason }));
             }
         };
 
@@ -346,24 +346,25 @@ impl Server {
         let mut briefed = 0;
         for task in digests {
             let mut entry = serde_json::to_value(&task).map_err(internal)?;
-            if reason != "finished" && LIVE.contains(&task.status.as_str()) && briefed < 4 {
-                if let Some(latest) = &task.latest {
-                    let text = format!(
-                        "Latest activity: {}\nRecent errors: {}",
-                        latest.last_activity.as_deref().unwrap_or("none yet"),
-                        if latest.errors.is_empty() {
-                            "none".into()
-                        } else {
-                            latest.errors.join(" | ")
-                        },
-                    );
-                    if let Some(update) =
-                        local::brief(self.router.config(), &task.task_id, &text).await
-                    {
-                        entry["update"] = json!(update);
-                    }
-                    briefed += 1;
+            if reason != "finished"
+                && LIVE.contains(&task.status.as_str())
+                && briefed < 4
+                && let Some(latest) = &task.latest
+            {
+                let text = format!(
+                    "Latest activity: {}\nRecent errors: {}",
+                    latest.last_activity.as_deref().unwrap_or("none yet"),
+                    if latest.errors.is_empty() {
+                        "none".into()
+                    } else {
+                        latest.errors.join(" | ")
+                    },
+                );
+                if let Some(update) = local::brief(self.router.config(), &task.task_id, &text).await
+                {
+                    entry["update"] = json!(update);
                 }
+                briefed += 1;
             }
             tasks.push(entry);
         }
@@ -419,14 +420,16 @@ impl Server {
     }
 
     #[tool(
-        description = "Show estimated five-hour and weekly usage, cooldowns, and attempt counts."
+        description = "Show each backend's five-hour and weekly usage, cooldowns, and attempt counts. A window reports the backend's own reading or a calibration; it is null with source \"unknown\" when nothing measures it. \"load\" is a local estimate used only to rank backends, never a percentage."
     )]
     async fn get_usage_report(&self) -> Result<CallToolResult, ErrorData> {
         let (enabled, models) = self.router.usage_report().map_err(internal)?;
         value(json!({ "enabled": enabled, "models": models }))
     }
 
-    #[tool(description = "Set local usage estimates from manually observed CLI usage percentages.")]
+    #[tool(
+        description = "Record a usage percentage read off a CLI (its /usage or /status output) as the measurement for that window. It holds until the window resets or the backend reports a newer figure of its own. Use it for a backend that reports nothing, such as agy."
+    )]
     async fn calibrate_usage(
         &self,
         Parameters(request): Parameters<CalibrationRequest>,
@@ -839,9 +842,45 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
             json!({ "status": "confirmation_required", "confirmation": confirmation })
         }
         Start::Disabled => json!({ "status": "disabled" }),
-        Start::Unavailable => json!({ "status": "unavailable" }),
+        Start::Unavailable(reason) => json!({ "status": "unavailable", "reason": reason }),
     };
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `santaro install-hosts [--dry-run]`: Baton instructions and the MCP entry for each host.
+fn install_hosts(args: &[String]) -> anyhow::Result<()> {
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    if let Some(other) = args.iter().find(|a| *a != "--dry-run") {
+        anyhow::bail!("unknown option {other}; usage: santaro install-hosts [--dry-run]");
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?;
+    let env = hosts::Env {
+        home,
+        appdata: std::env::var_os("APPDATA").map(std::path::PathBuf::from),
+        os: hosts::Os::current(),
+        exe: std::env::current_exe()?,
+        dry_run,
+        claude: find_on_path(&["claude.exe", "claude.cmd", "claude"]),
+    };
+    for change in hosts::install_hosts(&env) {
+        println!(
+            "{}{:<15} {:<28} {}",
+            if dry_run { "[dry run] " } else { "" },
+            change.host,
+            change.status,
+            change.path.display()
+        );
+    }
     Ok(())
 }
 
@@ -852,6 +891,9 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("install-hosts") {
+        return install_hosts(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("delegate") {
         return delegate(&args[1..]).await;
     }

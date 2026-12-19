@@ -98,6 +98,9 @@ impl Tail {
 pub struct Run<'a> {
     pub db: &'a Db,
     pub config: &'a Config,
+    /// The executable to launch, resolved by `locate`. It is the configured `binary` unless that
+    /// path no longer exists and a working CLI was found elsewhere.
+    pub binary: &'a Path,
     pub child_path: &'a OsStr,
     pub model: Backend,
     pub attempt: i64,
@@ -253,7 +256,7 @@ impl Run<'_> {
             .filter(|_| self.model == Backend::Agy)
             .map(|worker| worker_env(self.model, worker))
             .unwrap_or_default();
-        let mut command = CommandWrap::with_new(&backend.binary, |command| {
+        let mut command = CommandWrap::with_new(self.binary, |command| {
             command
                 .args(&args)
                 .current_dir(self.working_dir)
@@ -286,7 +289,13 @@ impl Run<'_> {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let reason = format!("Could not launch {}: {error}", self.model.name());
+                // Name the path. "os error 3" on its own sent people hunting for a quota bug.
+                let reason = format!(
+                    "Could not launch {} at {}: {error}. Check [backends.{}].binary in the Santaro config.",
+                    self.model.name(),
+                    self.binary.display(),
+                    self.model.name(),
+                );
                 self.db.finish_attempt(
                     self.attempt,
                     &Checkpoint {

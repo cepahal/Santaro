@@ -49,6 +49,9 @@ pub struct Service {
     /// How to start the service in the background, when it is a daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<Command>,
+    /// How to open Baton's desktop window; run with `--sidebar <url>` appended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Command>,
     #[serde(default)]
     pub info: Value,
 }
@@ -138,6 +141,7 @@ pub fn santaro(http: Option<Http>, state_dir: &Path) -> Result<Service> {
         }),
         http,
         launch: None,
+        desktop: None,
         info: serde_json::json!({
             "stateDir": state_dir,
             "routes": { "events": "/v1/events", "usage": "/v1/usage", "tasks": "/v1/tasks", "claims": "/v1/claims" },
@@ -211,6 +215,7 @@ mod tests {
             mcp: None,
             http: None,
             launch: None,
+            desktop: None,
             info: serde_json::json!({
                 "cli": { "command": "python", "args": ["/opt/keegan/keegan.py"] },
                 "projects": [{ "name": "Demo App", "root": root }],

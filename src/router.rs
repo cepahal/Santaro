@@ -2,7 +2,7 @@ use crate::{
     claims,
     classifier::{Category, Classifier},
     config::{Backend, Config},
-    db::{Confirmation, Db, TaskStatus, Usage, now},
+    db::{Confirmation, Db, Source, TaskStatus, Usage, now},
     runner::{Outcome, Progress, Run, WorkerLink},
     workspace,
 };
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -32,7 +32,10 @@ pub struct RouteRequest {
     pub task_hint: Option<Category>,
     /// Try this backend before automatic choices.
     pub preferred_model: Option<Backend>,
-    /// Set only with user confirmation. Applies to the first selected backend.
+    /// Set only with user confirmation. With preferred_model, that backend is tried first and
+    /// its weekly threshold, cooldown and five-hour limit are waived for this one attempt;
+    /// without one, the threshold is waived for whichever backend is selected. Later retries go
+    /// through the gate again, and no override reaches a backend with no executable.
     #[serde(default)]
     pub force_override: bool,
     /// Start the task and return an ID for polling.
@@ -103,13 +106,17 @@ pub struct Router {
     /// Per orchestrator, routed tasks that finished since its last run_local.
     unverified: Mutex<HashMap<String, Vec<String>>>,
     accounts: crate::accounts::Accounts,
+    /// Each backend's executable, resolved at startup. `Err` is why that backend cannot run at
+    /// all, so routing skips it instead of failing a task on it.
+    binaries: HashMap<Backend, std::result::Result<PathBuf, String>>,
 }
 
 pub enum Start {
     Accepted(Box<Job>),
     Confirmation(Confirmation),
     Disabled,
-    Unavailable,
+    /// No backend can take the task, and why.
+    Unavailable(String),
 }
 
 pub struct Job {
@@ -127,7 +134,7 @@ enum Selection {
     Ready(Backend),
     Confirmation(Confirmation),
     Disabled,
-    Unavailable,
+    Unavailable(String),
 }
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
@@ -155,7 +162,22 @@ impl Router {
             config.routing.initially_enabled,
             config.legacy_state_dir()?.as_deref(),
         )?;
+        let binaries: HashMap<_, _> = crate::locate::resolve_all(&config, &child_path)
+            .into_iter()
+            .collect();
+        for (model, resolved) in &binaries {
+            match resolved {
+                Ok(path) if path != &config.backend(*model).binary => {
+                    tracing::info!(backend = model.name(), path = %path.display(), "Configured binary is missing; using the one found instead")
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    tracing::warn!(backend = model.name(), %reason, "Backend unavailable")
+                }
+            }
+        }
         Ok(Self {
+            binaries,
             db,
             config,
             classifier,
@@ -185,6 +207,7 @@ impl Router {
         let time = now();
         let history = self.db.token_history(time)?;
         let sessions = self.db.session_tokens(time)?;
+        let models: Vec<_> = models.iter().map(baton_model).collect();
         Ok(serde_json::json!({
             "enabled": enabled, "models": models, "history": history, "sessions": sessions,
             "threshold_pct": self.config.routing.weekly_threshold_pct,
@@ -268,21 +291,17 @@ impl Router {
             Some(reading) => {
                 let live = |reset: Option<i64>| reset.is_none_or(|reset| reset > time);
                 if let Some(pct) = reading.five_pct.filter(|_| live(reading.five_reset)) {
-                    usage.five_hour_pct = pct;
+                    usage.five_hour_pct = Some(pct);
                     usage.five_hour_reset_at_unix = reading.five_reset;
-                    usage.five_hour_source = "observed";
+                    usage.five_hour_source = Source::Observed;
                 }
                 if let Some(pct) = reading.weekly_pct.filter(|_| live(reading.weekly_reset)) {
-                    usage.weekly_pct = pct;
+                    usage.weekly_pct = Some(pct);
                     usage.weekly_reset_at_unix = reading.weekly_reset;
-                    usage.weekly_source = "observed";
+                    usage.weekly_source = Source::Observed;
                 }
             }
-            None => {
-                let share = config.accounts.len() as f64;
-                usage.five_hour_pct /= share;
-                usage.weekly_pct /= share;
-            }
+            None => usage.load /= config.accounts.len() as f64,
         }
         // A backend-wide failure backoff still applies; a quota cooldown belongs to its account.
         usage
@@ -302,9 +321,8 @@ impl Router {
         let time = now();
         self.db.calibrate(
             model,
-            config,
             five.or(reset_five.then_some(0.0)),
-            weekly,
+            weekly.or(reset_week.then_some(0.0)),
             reset_week,
             time,
         )?;
@@ -331,7 +349,7 @@ impl Router {
         )? {
             Selection::Ready(model) => model,
             Selection::Disabled => return Ok(Start::Disabled),
-            Selection::Unavailable => return Ok(Start::Unavailable),
+            Selection::Unavailable(reason) => return Ok(Start::Unavailable(reason)),
             Selection::Confirmation(gate) => return Ok(Start::Confirmation(gate)),
         };
         let id = uuid::Uuid::new_v4().to_string();
@@ -357,6 +375,48 @@ impl Router {
             model,
             attempt,
         })))
+    }
+
+    /// The executable this backend launches with, or why it has none.
+    pub fn binary(&self, model: Backend) -> std::result::Result<&Path, &str> {
+        match self.binaries.get(&model) {
+            Some(Ok(path)) => Ok(path),
+            Some(Err(reason)) => Err(reason),
+            None => Err("this backend is not configured"),
+        }
+    }
+
+    fn launchable(&self, model: Backend) -> bool {
+        self.binary(model).is_ok()
+    }
+
+    /// Why nothing can take the task, naming each backend and its own reason. Without this a
+    /// missing executable reads the same as a spent quota, and the caller retries forever.
+    fn why_unavailable(&self, tried: &[Backend], time: i64) -> Result<String> {
+        let mut reasons = Vec::new();
+        for usage in self.usage(time)? {
+            let model = usage.model;
+            if self.excluded.contains(&model) {
+                continue;
+            }
+            let reason = if let Err(missing) = self.binary(model) {
+                missing.to_owned()
+            } else if tried.contains(&model) {
+                "already tried for this task".to_owned()
+            } else if let Some(until) = usage.cooldown_until_unix {
+                format!("in cooldown for another {}s", until - time)
+            } else if usage.five_hour_pct.is_some_and(|pct| pct >= 100.0) {
+                "at its five-hour limit".to_owned()
+            } else {
+                continue;
+            };
+            reasons.push(format!("{}: {reason}", model.name()));
+        }
+        Ok(if reasons.is_empty() {
+            "No backend is eligible for this task".to_owned()
+        } else {
+            format!("No eligible backends remain. {}", reasons.join("; "))
+        })
     }
 
     fn select(
@@ -399,10 +459,16 @@ impl Router {
             } else {
                 0.0
             };
-            candidate.five_hour_pct.max(candidate.weekly_pct) + penalty
+            candidate.pressure() + penalty
         };
+        // The backend the caller forced. Its quota gates do not apply to it: the user approved
+        // this one call on this one backend, which is the whole point of force_override.
+        let forced = preferred.filter(|_| force);
         candidates.retain(|usage| {
-            usage.available()
+            // Forcing cannot conjure an executable, so an unlaunchable backend is never a
+            // candidate. A quota gate is a policy and force_override waives it.
+            self.launchable(usage.model)
+                && (usage.available() || Some(usage.model) == forced)
                 && !tried.contains(&usage.model)
                 && !self.excluded.contains(&usage.model)
         });
@@ -412,27 +478,32 @@ impl Router {
                 .then_with(|| score(left).total_cmp(&score(right)))
         });
         let Some(selected) = candidates.first() else {
-            return Ok(Selection::Unavailable);
+            return Ok(Selection::Unavailable(self.why_unavailable(tried, time)?));
         };
         let threshold_pct = self.config.routing.weekly_threshold_pct;
         let override_selected = force && preferred.is_none_or(|model| model == selected.model);
-        if selected.weekly_pct >= threshold_pct && !override_selected {
+        // Only a measured weekly figure gates a backend. An estimate against a placeholder
+        // capacity is not evidence that a real quota is nearly spent.
+        let over_threshold =
+            |usage: &Usage| usage.weekly_pct.is_some_and(|pct| pct >= threshold_pct);
+        if over_threshold(selected) && !override_selected {
             let mut spillover = candidates
                 .iter()
                 .skip(1)
-                .filter(|usage| usage.weekly_pct < threshold_pct)
+                .filter(|usage| !over_threshold(usage))
                 .collect::<Vec<_>>();
             spillover.sort_by(|left, right| score(left).total_cmp(&score(right)));
+            let weekly_pct = selected.weekly_pct.unwrap_or_default();
             return Ok(Selection::Confirmation(Confirmation {
                 code: "CONFIRMATION_REQUIRED".into(),
                 model: selected.model,
-                weekly_pct: selected.weekly_pct,
+                weekly_pct,
                 threshold_pct,
                 spillover: spillover.iter().map(|usage| usage.model).collect(),
                 message: format!(
                     "CONFIRMATION_REQUIRED: {} is at {:.2}% weekly usage (threshold: {}%). Ask the user to confirm before re-calling with preferred_model=\"{}\" and force_override=true, or approve spillover.",
                     selected.model.name(),
-                    selected.weekly_pct,
+                    weekly_pct,
                     threshold_pct,
                     selected.model.name(),
                 ),
@@ -893,9 +964,14 @@ impl Router {
             if let Some(account) = account {
                 tracing::info!(task_id = %id, model = model.name(), account = %account.name, "Running on account");
             }
+            let binary = self
+                .binary(model)
+                .map_err(|reason| anyhow!("{} cannot be launched: {reason}", model.name()))?
+                .to_path_buf();
             let outcome = Run {
                 db: &self.db,
                 config: &self.config,
+                binary: &binary,
                 child_path: &self.child_path,
                 model,
                 attempt,
@@ -973,26 +1049,22 @@ impl Router {
                 Selection::Disabled => {
                     return Finish::done(status, Some("Router paused before failover"), None);
                 }
-                Selection::Unavailable => {
-                    let reason = if remaining.is_some() {
-                        let details = snapshot
-                            .attempts
-                            .iter()
-                            .filter_map(|attempt| {
-                                attempt
-                                    .reason
-                                    .as_deref()
-                                    .map(|r| format!("{}: {r}", attempt.model))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        if details.is_empty() {
-                            "No eligible backends remain".to_string()
-                        } else {
-                            format!("No eligible backends remain ({details})")
-                        }
+                Selection::Unavailable(why) => {
+                    let details = snapshot
+                        .attempts
+                        .iter()
+                        .filter_map(|attempt| {
+                            attempt
+                                .reason
+                                .as_deref()
+                                .map(|r| format!("{}: {r}", attempt.model))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let reason = if details.is_empty() {
+                        why
                     } else {
-                        "No eligible backends remain".to_string()
+                        format!("{why} (attempts so far: {details})")
                     };
                     return Finish::done(status, Some(&reason), None);
                 }
@@ -1002,6 +1074,28 @@ impl Router {
             }
         }
     }
+}
+
+/// One model's usage in Baton's wire shape, whose schema requires a number per window. An
+/// unmeasured window sends its estimate load, clamped, and says `unknown` in its source, so the
+/// viewer keeps working while the number it shows stays inside the range a percentage can take.
+/// `get_usage_report` sends the measurement itself, `null` when there is none.
+fn baton_model(usage: &Usage) -> serde_json::Value {
+    let pct = |measured: Option<f64>| measured.unwrap_or_else(|| usage.load.clamp(0.0, 100.0));
+    serde_json::json!({
+        "model": usage.model,
+        "five_hour_pct": pct(usage.five_hour_pct),
+        "weekly_pct": pct(usage.weekly_pct),
+        "five_hour_source": usage.five_hour_source.name(),
+        "weekly_source": usage.weekly_source.name(),
+        "five_hour_reset_at_unix": usage.five_hour_reset_at_unix,
+        "weekly_reset_at_unix": usage.weekly_reset_at_unix,
+        "cooldown_until_unix": usage.cooldown_until_unix,
+        "observed_at_unix": usage.observed_at_unix,
+        "attempts": usage.attempts,
+        "completed": usage.completed,
+        "load": usage.load,
+    })
 }
 
 /// Where a task runs: in its shared working_dir, or an isolated worktree of it.

@@ -21,7 +21,25 @@ struct Session {
 
 impl Session {
     fn start(config: &Path) -> Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_santaro-router"))
+        Self::start_with(config, json!({}), &[])
+    }
+
+    /// Starts a session with the given client capabilities and extra environment.
+    fn start_with(config: &Path, capabilities: Value, envs: &[(&str, String)]) -> Result<Self> {
+        // A port nothing listens on, so no test ever reaches a real Baton.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.local_addr()?.port()
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_santaro-router"));
+        command.env("BATON_PORT", closed.to_string()).env(
+            "SANTARO_URL_OPENER",
+            format!("record:{}", config.with_file_name("opened.log").display()),
+        );
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
             .env("LLM_ROUTER_CONFIG", config)
             // Keep this machine's Codex rate-limit readings out of the tests.
             .env("CODEX_HOME", config.parent().unwrap_or(config))
@@ -53,7 +71,7 @@ impl Session {
             "initialize",
             json!({
                 "protocolVersion": "2025-11-25",
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {"name": "router-test", "version": "1"},
             }),
         )?;
@@ -224,6 +242,50 @@ fn config(dir: &Path, fixtures: [Fixture; 3], timeout_seconds: u64) -> Result<st
         ));
     }
     std::fs::write(&path, config)?;
+    Ok(path)
+}
+
+/// Points every lookup `locate` makes at `dir`, so a test never finds this machine's real CLIs.
+/// `System32` stays on `PATH` because Windows needs it; it holds no agent CLI.
+fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
+    let mut path = dir.to_string_lossy().into_owned();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        path.push(';');
+        path.push_str(&Path::new(&root).join("System32").to_string_lossy());
+    }
+    vec![
+        ("PATH", path),
+        ("USERPROFILE", dir.to_string_lossy().into_owned()),
+        ("HOME", dir.to_string_lossy().into_owned()),
+        (
+            "npm_config_prefix",
+            dir.join("npm").to_string_lossy().into_owned(),
+        ),
+    ]
+}
+
+/// A config whose named backends point at an absolute path that does not exist.
+fn config_missing(dir: &Path, gone: &[&str]) -> Result<std::path::PathBuf> {
+    let path = config(dir, [Fixture::Success; 3], 10)?;
+    let text = std::fs::read_to_string(&path)?;
+    let mut out = String::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("[backends.") {
+            section = name.trim_end_matches(']').to_owned();
+        }
+        if line.starts_with("binary = ") && gone.contains(&section.as_str()) {
+            let absent = dir.join(format!("not-installed/{section}.exe"));
+            out.push_str(&format!(
+                "binary = {}\n",
+                toml::Value::String(absent.to_string_lossy().into_owned())
+            ));
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(&path, out)?;
     Ok(path)
 }
 
@@ -852,6 +914,212 @@ fn rotates_codex_accounts_before_spilling_over() -> Result<()> {
     assert!(
         report["models"][0]["cooldown_until_unix"].is_number(),
         "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn open_baton_without_mcp_apps_reports_the_failure_honestly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    // No MCP Apps capability and Baton's port is closed: an error, never a claimed success.
+    let mut session = Session::start(&config)?;
+    let response = session.call("tools/call", json!({"name": "open_baton", "arguments": {}}))?;
+    assert_eq!(response["isError"], true, "{response}");
+    let text = response["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.starts_with("Could not open Baton"), "{text}");
+    assert!(!text.contains("Opened Baton"), "{text}");
+    assert!(!dir.path().join("opened.log").exists());
+    Ok(())
+}
+
+#[test]
+fn open_baton_falls_back_to_the_opener_without_mcp_apps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let baton = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = baton.local_addr()?.port();
+    let mut session = Session::start_with(&config, json!({}), &[("BATON_PORT", port.to_string())])?;
+    let response = session.call("tools/call", json!({"name": "open_baton", "arguments": {}}))?;
+    assert!(response["isError"] != true, "{response}");
+    assert!(
+        response["_meta"]["ui"]["resourceUri"].is_null(),
+        "{response}"
+    );
+    assert!(response["structuredContent"].is_null(), "{response}");
+    let opened = std::fs::read_to_string(dir.path().join("opened.log"))?;
+    assert_eq!(opened.trim(), format!("http://127.0.0.1:{port}/?sidebar"));
+    Ok(())
+}
+
+/// `force_override` is the user's approval to use one backend past its quota policy. It used to
+/// be read only at the weekly-threshold gate, and only when the preferred backend had already
+/// been selected, while the availability filter ran first: a preferred backend in cooldown or at
+/// its five-hour limit was dropped before the override was ever consulted. The reported symptoms
+/// were `preferred_model="claude", force_override=true` running codex and reporting "No eligible
+/// backends remain", and `preferred_model="agy"` reporting "unavailable".
+#[test]
+fn force_override_runs_the_preferred_backend_past_its_own_five_hour_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let mut session = Session::start(&config)?;
+    for model in ["codex", "agy", "claude"] {
+        session.tool(
+            "calibrate_usage",
+            json!({"model": model, "five_hour_pct": 100}),
+        )?;
+    }
+    let task = json!({"prompt": "Implement a feature", "working_dir": dir.path()});
+    let blocked = session.tool("route_task", task.clone())?;
+    assert_eq!(blocked["status"], "unavailable", "{blocked}");
+    let reason = blocked["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("five-hour limit"), "{blocked}");
+    assert!(
+        reason.contains("claude:"),
+        "every backend is named: {blocked}"
+    );
+
+    for model in ["claude", "agy"] {
+        let mut forced = task.clone();
+        forced["preferred_model"] = model.into();
+        forced["force_override"] = true.into();
+        let result = session.tool("route_task", forced)?;
+        assert_eq!(result["status"], "completed", "{model}: {result}");
+        assert_eq!(result["attempts"][0]["model"], model, "{result}");
+        assert_eq!(
+            result["attempts"].as_array().unwrap().len(),
+            1,
+            "the forced backend is tried first, not after a failure: {result}"
+        );
+    }
+    Ok(())
+}
+
+/// The same approval waives a cooldown, the other half of what `available()` rules out.
+#[test]
+fn force_override_waives_a_cooldown_on_the_preferred_backend() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Quota, Fixture::Success, Fixture::Success],
+        10,
+    )?;
+    let mut session = Session::start(&config)?;
+    let first = session.tool("route_task", args(dir.path()))?;
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(first["attempts"][0]["model"], "codex");
+    let report = session.tool("get_usage_report", json!({}))?;
+    assert!(
+        report["models"][0]["cooldown_until_unix"].is_number(),
+        "codex should be cooling down: {report}"
+    );
+    let mut forced = args(dir.path());
+    forced["force_override"] = true.into();
+    let result = session.tool("route_task", forced)?;
+    assert_eq!(
+        result["attempts"][0]["model"], "codex",
+        "the cooling-down backend is still tried first when forced: {result}"
+    );
+    Ok(())
+}
+
+/// An unmeasured window reports no percentage rather than a guess. agy was reported at "122%
+/// of its five-hour window" from estimate units against a placeholder capacity, which also made
+/// it unavailable. `calibrate_usage` is what turns a window into a measurement.
+#[test]
+fn usage_reports_unknown_windows_as_unknown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let mut session = Session::start(&config)?;
+    let report = session.tool("get_usage_report", json!({}))?;
+    for model in report["models"].as_array().unwrap() {
+        assert!(model["five_hour_pct"].is_null(), "{model}");
+        assert_eq!(model["five_hour_source"], "unknown", "{model}");
+        assert_eq!(model["weekly_source"], "unknown", "{model}");
+    }
+    // Work charges a load, and the windows stay unmeasured rather than inventing a percentage.
+    session.tool("route_task", args(dir.path()))?;
+    let report = session.tool("get_usage_report", json!({}))?;
+    let codex = &report["models"][0];
+    assert!(codex["five_hour_pct"].is_null(), "{codex}");
+    assert!(codex["load"].as_f64().unwrap() > 0.0, "{codex}");
+
+    session.tool(
+        "calibrate_usage",
+        json!({"model": "codex", "five_hour_pct": 64}),
+    )?;
+    let report = session.tool("get_usage_report", json!({}))?;
+    assert_eq!(report["models"][0]["five_hour_pct"], 64.0);
+    assert_eq!(report["models"][0]["five_hour_source"], "calibrated");
+    Ok(())
+}
+
+/// A configured `binary` that no longer exists (a Store package that updated under its version
+/// folder, an npm global that moved) made every task on that backend die with
+/// `Could not launch codex: The system cannot find the path specified. (os error 3)`, burning an
+/// attempt and a cooldown each time. A backend with no executable is now simply not a candidate.
+#[test]
+fn a_backend_with_no_executable_is_skipped_instead_of_failing_the_task() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config_missing(dir.path(), &["codex"])?;
+    let mut session = Session::start_with(&config, json!({}), &sealed_env(dir.path()))?;
+    let result = session.tool("route_task", args(dir.path()))?;
+    assert_eq!(result["status"], "completed", "{result}");
+    let models: Vec<_> = result["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|attempt| attempt["model"].as_str().unwrap())
+        .collect();
+    assert!(
+        !models.contains(&"codex"),
+        "codex cannot launch, so it is never attempted: {models:?}"
+    );
+
+    // Forcing cannot conjure an executable, so it does not put codex back in the running.
+    let mut forced = args(dir.path());
+    forced["force_override"] = true.into();
+    let result = session.tool("route_task", forced)?;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_ne!(result["attempts"][0]["model"], "codex", "{result}");
+    Ok(())
+}
+
+#[test]
+fn no_installed_backend_reports_why_each_one_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config_missing(dir.path(), &["codex", "agy", "claude"])?;
+    let mut session = Session::start_with(&config, json!({}), &sealed_env(dir.path()))?;
+    let result = session.tool("route_task", args(dir.path()))?;
+    assert_eq!(result["status"], "unavailable", "{result}");
+    let reason = result["reason"].as_str().unwrap_or_default();
+    for model in ["codex", "agy", "claude"] {
+        assert!(reason.contains(model), "{model} unnamed: {reason}");
+        assert!(
+            reason.contains(&format!("[backends.{model}].binary")),
+            "no config key to fix: {reason}"
+        );
+    }
+    assert!(reason.contains("not installed"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn open_baton_returns_the_app_when_the_client_advertises_mcp_apps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let capabilities = json!({"extensions": {"io.modelcontextprotocol/ui": {
+        "mimeTypes": ["text/html;profile=mcp-app"]
+    }}});
+    let mut session = Session::start_with(&config, capabilities, &[])?;
+    let response = session.call("tools/call", json!({"name": "open_baton", "arguments": {}}))?;
+    assert_eq!(
+        response["_meta"]["ui"]["resourceUri"], "ui://santaro/baton",
+        "{response}"
+    );
+    assert!(
+        !dir.path().join("opened.log").exists(),
+        "no fallback expected"
     );
     Ok(())
 }

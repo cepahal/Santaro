@@ -29,25 +29,71 @@ pub struct Db {
     _lock: File,
 }
 
+/// Where a window's percentage comes from. Santaro can only *measure* a window when the backend
+/// reports it or the user calibrates it. Local estimate units have no conversion to a percentage
+/// (their capacities are uncalibrated guesses), so an unmeasured window has no number at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The backend's own rate-limit report.
+    Observed,
+    /// A percentage the user entered with `calibrate_usage`.
+    Calibrated,
+    /// No live reading and no calibration: Santaro does not know.
+    Unknown,
+}
+
+impl Source {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Calibrated => "calibrated",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn parse(name: &str) -> Self {
+        match name {
+            "calibrated" => Self::Calibrated,
+            _ => Self::Observed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Usage {
     pub model: Backend,
-    pub five_hour_pct: f64,
-    pub weekly_pct: f64,
+    /// Measured utilization, or `None` when nothing measures the window.
+    pub five_hour_pct: Option<f64>,
+    pub weekly_pct: Option<f64>,
     pub weekly_reset_at_unix: Option<i64>,
     pub five_hour_reset_at_unix: Option<i64>,
     pub cooldown_until_unix: Option<i64>,
     pub attempts: u64,
     pub completed: u64,
-    /// `observed` when a backend-reported reading anchors the numbers, else `estimated`.
-    pub five_hour_source: &'static str,
-    pub weekly_source: &'static str,
+    /// Local estimate units charged to this backend, as a share of its configured capacity
+    /// (×100, the busier window). It orders a backend against the others and nothing else: the
+    /// capacities are placeholders, so it is not a utilization and never gates routing.
+    pub load: f64,
+    pub five_hour_source: Source,
+    pub weekly_source: Source,
     pub observed_at_unix: Option<i64>,
 }
 
 impl Usage {
+    /// A backend routing may pick. Only a cooldown or a *measured* full five-hour window rules
+    /// one out: a local estimate is not evidence that a real quota is spent.
     pub fn available(&self) -> bool {
-        self.five_hour_pct < 100.0 && self.cooldown_until_unix.is_none()
+        self.cooldown_until_unix.is_none() && self.five_hour_pct.is_none_or(|pct| pct < 100.0)
+    }
+
+    /// How busy this backend looks for ranking: its measured utilization when a window has one,
+    /// else its estimate load. A measurement always beats the estimate it replaces.
+    pub fn pressure(&self) -> f64 {
+        match (self.five_hour_pct, self.weekly_pct) {
+            (None, None) => self.load,
+            (five, weekly) => five.unwrap_or(0.0).max(weekly.unwrap_or(0.0)),
+        }
     }
 }
 
@@ -245,6 +291,15 @@ impl Db {
             tx.execute_batch(crate::claims::SCHEMA)?;
             tx.pragma_update(None, "user_version", 4)?;
         }
+        if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))? < 5 {
+            // A calibration is a measurement the user supplies, stored beside backend readings.
+            // Rows written before this all came from the backends themselves.
+            tx.execute_batch(
+                "ALTER TABLE observed_usage ADD COLUMN five_source TEXT NOT NULL DEFAULT 'observed';
+                 ALTER TABLE observed_usage ADD COLUMN weekly_source TEXT NOT NULL DEFAULT 'observed';",
+            )?;
+            tx.pragma_update(None, "user_version", 5)?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO settings VALUES (1, ?1)",
             [initially_enabled],
@@ -399,14 +454,17 @@ impl Db {
     /// Saves a backend-reported reading. Fields the reading lacks keep their last value.
     pub fn observe(&self, model: &str, at: i64, observed: &Observed) -> Result<()> {
         self.connection()?.execute(
-            "INSERT INTO observed_usage (model, at, five_pct, five_reset, weekly_pct, weekly_reset)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO observed_usage
+               (model, at, five_pct, five_reset, weekly_pct, weekly_reset, five_source, weekly_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'observed', 'observed')
              ON CONFLICT(model) DO UPDATE SET
                at = max(at, excluded.at),
                five_pct = coalesce(excluded.five_pct, five_pct),
                five_reset = coalesce(excluded.five_reset, five_reset),
                weekly_pct = coalesce(excluded.weekly_pct, weekly_pct),
-               weekly_reset = coalesce(excluded.weekly_reset, weekly_reset)
+               weekly_reset = coalesce(excluded.weekly_reset, weekly_reset),
+               five_source = CASE WHEN excluded.five_pct IS NULL THEN five_source ELSE 'observed' END,
+               weekly_source = CASE WHEN excluded.weekly_pct IS NULL THEN weekly_source ELSE 'observed' END
              WHERE excluded.at >= observed_usage.at",
             params![
                 model,
@@ -745,12 +803,31 @@ impl Db {
             .optional()?
             .unwrap_or((None, 0));
         let start = start.map(|start| cycle_start(start, time));
-        type Reading = (i64, Option<f64>, Option<i64>, Option<f64>, Option<i64>);
+        type Reading = (
+            i64,
+            Option<f64>,
+            Option<i64>,
+            Option<f64>,
+            Option<i64>,
+            String,
+            String,
+        );
         let reading: Option<Reading> = connection
             .query_row(
-                "SELECT at, five_pct, five_reset, weekly_pct, weekly_reset FROM observed_usage WHERE model = ?1",
+                "SELECT at, five_pct, five_reset, weekly_pct, weekly_reset, five_source, weekly_source
+                 FROM observed_usage WHERE model = ?1",
                 [name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()?;
         let (five, weekly): (f64, f64) = connection.query_row(
@@ -767,54 +844,55 @@ impl Db {
             [name],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let share = |units: f64, capacity: f64| (units + reserved).max(0.0) / capacity * 100.0;
         let mut usage = Usage {
             model,
-            five_hour_pct: (five + reserved).max(0.0) / config.five_hour_capacity * 100.0,
-            weekly_pct: (weekly + reserved).max(0.0) / config.weekly_capacity * 100.0,
+            five_hour_pct: None,
+            weekly_pct: None,
             weekly_reset_at_unix: start.map(|start| start + WEEK),
             five_hour_reset_at_unix: None,
             cooldown_until_unix: (cooldown > time).then_some(cooldown),
             attempts,
             completed,
-            five_hour_source: "estimated",
-            weekly_source: "estimated",
+            load: share(five, config.five_hour_capacity).max(share(weekly, config.weekly_capacity)),
+            five_hour_source: Source::Unknown,
+            weekly_source: Source::Unknown,
             observed_at_unix: None,
         };
-        if let Some((at, five_pct, five_reset, weekly_pct, weekly_reset)) = reading {
-            // Estimates recorded after the reading, plus running reservations.
-            let (five_since, weekly_since): (f64, f64) = connection.query_row(
-                "SELECT coalesce(sum(CASE WHEN at > ?3 THEN five ELSE 0 END), 0.0),
-                        coalesce(sum(weekly), 0.0)
-                 FROM usage_events WHERE model = ?1 AND at > ?2",
-                params![name, at, time - FIVE_HOURS],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
+        // A reading is the window's utilization, full stop. Local estimates are never added on
+        // top: a backend's own report already counts the Santaro runs that produced it, and the
+        // report arrives mid-run while the charge lands at the end, so adding it double-counts
+        // every attempt against a capacity nobody calibrated.
+        if let Some((at, five_pct, five_reset, weekly_pct, weekly_reset, five_src, weekly_src)) =
+            reading
+        {
             let live = |reset: Option<i64>, length: i64| match reset {
                 Some(reset) => reset > time,
                 None => at > time - length,
             };
             if let Some(pct) = five_pct.filter(|_| live(five_reset, FIVE_HOURS)) {
-                usage.five_hour_pct =
-                    pct + (five_since + reserved).max(0.0) / config.five_hour_capacity * 100.0;
+                usage.five_hour_pct = Some(pct);
                 usage.five_hour_reset_at_unix = five_reset;
-                usage.five_hour_source = "observed";
+                usage.five_hour_source = Source::parse(&five_src);
                 usage.observed_at_unix = Some(at);
             }
             if let Some(pct) = weekly_pct.filter(|_| live(weekly_reset, WEEK)) {
-                usage.weekly_pct =
-                    pct + (weekly_since + reserved).max(0.0) / config.weekly_capacity * 100.0;
+                usage.weekly_pct = Some(pct);
                 usage.weekly_reset_at_unix = weekly_reset.or(usage.weekly_reset_at_unix);
-                usage.weekly_source = "observed";
+                usage.weekly_source = Source::parse(&weekly_src);
                 usage.observed_at_unix = Some(at);
             }
         }
         Ok(usage)
     }
 
+    /// Records percentages the user read off a CLI. A calibration is a measurement, so it is
+    /// stored where backend readings live and anchors the window the same way. It is not turned
+    /// into estimate units: those are in uncalibrated capacity units, so one delegated run used
+    /// to wipe a calibration out.
     pub fn calibrate(
         &self,
         model: Backend,
-        config: &BackendConfig,
         five_pct: Option<f64>,
         weekly_pct: Option<f64>,
         reset_week: bool,
@@ -833,23 +911,6 @@ impl Db {
                 [name],
             )?;
         }
-        if five_pct.is_some() || weekly_pct.is_some() || reset_week {
-            // A manual calibration replaces backend readings for the windows it sets.
-            // Stamped with the calibration time, so older readings found later are ignored.
-            tx.execute(
-                "INSERT INTO observed_usage (model, at) VALUES (?1, ?4)
-                 ON CONFLICT(model) DO UPDATE SET
-                   at = max(at, ?4),
-                   five_pct = CASE WHEN ?2 THEN NULL ELSE five_pct END,
-                   weekly_pct = CASE WHEN ?3 THEN NULL ELSE weekly_pct END",
-                params![
-                    name,
-                    five_pct.is_some(),
-                    weekly_pct.is_some() || reset_week,
-                    time
-                ],
-            )?;
-        }
         let mut start = ensure_week(&tx, name, time)?;
         if reset_week {
             tx.execute(
@@ -865,17 +926,28 @@ impl Db {
                 params![name, start],
             )?;
         }
-        let reserved: f64 = tx.query_row(
-            "SELECT coalesce(sum(estimate), 0.0) FROM attempts WHERE model = ?1 AND status = 'running'",
-            [name], |row| row.get(0),
-        )?;
-        let five = five_pct.map_or(0.0, |pct| {
-            pct / 100.0 * config.five_hour_capacity - reserved
-        });
-        let weekly = weekly_pct.map_or(0.0, |pct| pct / 100.0 * config.weekly_capacity - reserved);
+        // Stamped with the calibration time, so an older backend reading found later loses.
+        // A window the call does not name keeps whatever measured it.
         tx.execute(
-            "INSERT INTO usage_events VALUES (?1, ?2, ?3, ?4)",
-            params![name, time, five, weekly],
+            "INSERT INTO observed_usage
+               (model, at, five_pct, five_reset, weekly_pct, weekly_reset, five_source, weekly_source)
+             VALUES (?1, ?2, ?3, NULL, ?4, NULL, 'calibrated', 'calibrated')
+             ON CONFLICT(model) DO UPDATE SET
+               at = max(at, ?2),
+               five_pct = CASE WHEN ?5 THEN ?3 ELSE five_pct END,
+               five_reset = CASE WHEN ?5 THEN NULL ELSE five_reset END,
+               five_source = CASE WHEN ?5 THEN 'calibrated' ELSE five_source END,
+               weekly_pct = CASE WHEN ?6 THEN ?4 ELSE weekly_pct END,
+               weekly_reset = CASE WHEN ?6 THEN NULL ELSE weekly_reset END,
+               weekly_source = CASE WHEN ?6 THEN 'calibrated' ELSE weekly_source END",
+            params![
+                name,
+                time,
+                five_pct,
+                weekly_pct,
+                five_pct.is_some(),
+                weekly_pct.is_some()
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -984,28 +1056,33 @@ mod tests {
         backends.codex
     }
 
+    /// The real Claude backend: a five-hour "capacity" of 80 estimate units, against which one
+    /// delegated run charges hundreds. See `a_runs_own_charge_is_not_added_to_its_own_reading`.
+    fn claude() -> BackendConfig {
+        let mut config = backend();
+        config.five_hour_capacity = 80.0;
+        config.weekly_capacity = 300.0;
+        config
+    }
+
     #[test]
     fn five_hour_window_expires_independently_of_weekly_cycle() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Db::open(dir.path(), true, None)?;
         let config = backend();
         let start = 1_000_000;
-        db.calibrate(
-            Backend::Codex,
-            &config,
-            Some(50.0),
-            Some(75.0),
-            false,
-            start,
-        )?;
+        db.calibrate(Backend::Codex, Some(50.0), Some(75.0), false, start)?;
         let before = db.usage(Backend::Codex, &config, start + FIVE_HOURS - 1)?;
-        assert_eq!(before.five_hour_pct, 50.0);
-        assert_eq!(before.weekly_pct, 75.0);
+        assert_eq!(before.five_hour_pct, Some(50.0));
+        assert_eq!(before.weekly_pct, Some(75.0));
+        assert_eq!(before.five_hour_source, Source::Calibrated);
         let after = db.usage(Backend::Codex, &config, start + FIVE_HOURS)?;
-        assert_eq!(after.five_hour_pct, 0.0);
-        assert_eq!(after.weekly_pct, 75.0);
+        // The calibration only spoke for its own window. Past it, Santaro does not know.
+        assert_eq!(after.five_hour_pct, None);
+        assert_eq!(after.five_hour_source, Source::Unknown);
+        assert_eq!(after.weekly_pct, Some(75.0));
         let week = db.usage(Backend::Codex, &config, start + WEEK)?;
-        assert_eq!(week.weekly_pct, 0.0);
+        assert_eq!(week.weekly_pct, None);
         assert_eq!(week.weekly_reset_at_unix, Some(start + 2 * WEEK));
         Ok(())
     }
@@ -1027,15 +1104,15 @@ mod tests {
             },
         )?;
         let usage = db.usage(Backend::Codex, &config, time + 1)?;
-        assert_eq!(usage.five_hour_pct, 97.0);
-        assert_eq!(usage.weekly_pct, 51.0);
-        assert_eq!(usage.five_hour_source, "observed");
-        assert!(!usage.available() || usage.five_hour_pct < 100.0);
+        assert_eq!(usage.five_hour_pct, Some(97.0));
+        assert_eq!(usage.weekly_pct, Some(51.0));
+        assert_eq!(usage.five_hour_source, Source::Observed);
+        assert!(usage.available());
         // After the five-hour reset only the weekly reading still applies.
         let later = db.usage(Backend::Codex, &config, time + 601)?;
-        assert_eq!(later.five_hour_source, "estimated");
-        assert_eq!(later.five_hour_pct, 0.0);
-        assert_eq!(later.weekly_pct, 51.0);
+        assert_eq!(later.five_hour_source, Source::Unknown);
+        assert_eq!(later.five_hour_pct, None);
+        assert_eq!(later.weekly_pct, Some(51.0));
         // An older reading does not replace a newer one.
         db.observe(
             "codex",
@@ -1047,32 +1124,159 @@ mod tests {
         )?;
         assert_eq!(
             db.usage(Backend::Codex, &config, time + 1)?.five_hour_pct,
-            97.0
+            Some(97.0)
         );
         Ok(())
     }
 
+    /// Claude streams its `rate_limit_event` while a run is still going; the run's estimated
+    /// charge lands when it finishes, after the reading. Adding that charge on top of the
+    /// reading made every run count itself twice, against a placeholder capacity: the live
+    /// database reported five-hour 330.4% and weekly 92.7% off a reading of 54% and 19%.
     #[test]
-    fn live_reservations_contribute_to_both_windows() -> Result<()> {
+    fn a_runs_own_charge_is_not_added_to_its_own_reading() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let time = now();
-        let config = backend();
         let db = Db::open(dir.path(), true, None)?;
+        let config = claude();
+        let time = 1_797_660_728;
+        db.observe(
+            "claude",
+            time,
+            &Observed {
+                five_pct: Some(54.0),
+                five_reset: Some(time + 14_872),
+                weekly_pct: Some(19.0),
+                weekly_reset: Some(time + 546_472),
+            },
+        )?;
+        // The charge the run recorded on finishing, taken from the live database.
         let attempt = db.start_attempt(
-            "abc",
+            "task",
             "general",
-            Backend::Codex,
-            config.weekly_capacity * 0.75,
+            Backend::Claude,
+            221.118_070_373,
             time,
             dir.path(),
             None,
             None,
         )?;
-        let usage = db.usage(Backend::Codex, &config, time)?;
-        assert_eq!(usage.weekly_pct, 75.0);
-        assert!(usage.five_hour_pct >= 100.0);
+        db.finish_attempt(
+            attempt,
+            &Checkpoint {
+                stdout: &[],
+                stderr: &[],
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                estimate: 221.118_070_373,
+                stdout_chunk: &[],
+                stderr_chunk: &[],
+                tokens: None,
+            },
+            "completed",
+            Some(0),
+            None,
+            None,
+        )?;
+        let usage = db.usage(Backend::Claude, &config, time + 351)?;
+        assert_eq!(usage.five_hour_pct, Some(54.0), "the backend's own figure");
+        assert_eq!(usage.weekly_pct, Some(19.0));
+        assert_eq!(usage.five_hour_source, Source::Observed);
+        assert!(usage.available(), "54% is not a spent window");
+        // What the old `reading + charge / capacity` sum produced from these same rows. The
+        // charge is still visible as load, where nothing can read it as a percentage.
+        let charge = 221.118_070_373;
+        assert!(
+            (54.0 + charge / config.five_hour_capacity * 100.0 - 330.397_588_0).abs() < 1e-6,
+            "the reported 330.4% came from this sum"
+        );
+        assert!(
+            (19.0 + charge / config.weekly_capacity * 100.0 - 92.706_023_5).abs() < 1e-6,
+            "and the reported 92.7% from this one"
+        );
+        assert!(usage.load > 100.0, "{}", usage.load);
+        Ok(())
+    }
+
+    /// Without a reading the estimate is units of an uncalibrated capacity, so it is reported as
+    /// no figure at all rather than as agy's "122% of the five-hour window".
+    #[test]
+    fn an_unmeasured_window_has_no_percentage_and_never_blocks_routing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path(), true, None)?;
+        let config = claude();
+        let time = now();
+        let attempt = db.start_attempt(
+            "task",
+            "general",
+            Backend::Agy,
+            config.five_hour_capacity * 3.0,
+            time,
+            dir.path(),
+            None,
+            None,
+        )?;
+        let usage = db.usage(Backend::Agy, &config, time)?;
+        assert_eq!(usage.five_hour_pct, None);
+        assert_eq!(usage.weekly_pct, None);
+        assert_eq!(usage.five_hour_source, Source::Unknown);
+        assert_eq!(usage.pressure(), usage.load, "ranking still uses the load");
+        assert!(
+            usage.available(),
+            "an estimate is not evidence that a quota is spent"
+        );
         db.cancel_unstarted(attempt)?;
-        assert_eq!(db.usage(Backend::Codex, &config, time)?.weekly_pct, 0.0);
+        assert_eq!(db.usage(Backend::Agy, &config, time)?.load, 0.0);
+        Ok(())
+    }
+
+    /// A calibration is the user's own measurement, so a later delegated run cannot erase it.
+    /// Before, it was stored as `pct × capacity` estimate units and one run swamped it.
+    #[test]
+    fn a_calibration_survives_the_next_run() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path(), true, None)?;
+        let config = claude();
+        let time = now();
+        db.calibrate(Backend::Claude, Some(64.0), None, false, time)?;
+        let attempt = db.start_attempt(
+            "task",
+            "general",
+            Backend::Claude,
+            500.0,
+            time,
+            dir.path(),
+            None,
+            None,
+        )?;
+        let usage = db.usage(Backend::Claude, &config, time + 60)?;
+        assert_eq!(usage.five_hour_pct, Some(64.0));
+        assert_eq!(usage.five_hour_source, Source::Calibrated);
+        assert_eq!(usage.weekly_pct, None, "the call named only one window");
+        db.cancel_unstarted(attempt)?;
+        // A newer backend reading replaces the calibration; the backend knows better.
+        db.observe(
+            "claude",
+            time + 120,
+            &Observed {
+                five_pct: Some(70.0),
+                five_reset: Some(time + 3600),
+                ..Default::default()
+            },
+        )?;
+        let usage = db.usage(Backend::Claude, &config, time + 180)?;
+        assert_eq!(usage.five_hour_pct, Some(70.0));
+        assert_eq!(usage.five_hour_source, Source::Observed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_measured_full_five_hour_window_blocks_the_backend() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path(), true, None)?;
+        let config = backend();
+        let time = now();
+        db.calibrate(Backend::Codex, Some(100.0), None, false, time)?;
+        assert!(!db.usage(Backend::Codex, &config, time)?.available());
         Ok(())
     }
 }

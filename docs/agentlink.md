@@ -60,6 +60,10 @@ Written by `baton start`. `http.url` is the local viewer,
 `launch` starts the daemon, and `info.mcpAppHtml` is the built MCP App
 sidebar (`pnpm build:mcp-app`), when present.
 
+Optional `desktop` (`{command, args}`) opens Baton's desktop window. Santaro runs it
+with `--sidebar <url>` appended when a host cannot render the MCP App; without it
+Santaro opens `http://127.0.0.1:<port>/?sidebar` with the OS URL opener.
+
 ## Who uses what
 
 | Reader  | Reads   | For                                                                                                                                |
