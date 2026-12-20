@@ -13,6 +13,7 @@ mod locate;
 mod observed;
 mod router;
 mod runner;
+mod selfupdate;
 mod token_usage;
 mod workspace;
 
@@ -805,7 +806,7 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         !prompt.trim().is_empty() && !prompt.contains('\0'),
         "the prompt file is empty"
     );
-    let router = Arc::new(Router::new(Config::load()?)?);
+    let router = Arc::new(startup(|| Router::new(Config::load()?))?);
     let worker = std::env::var("SANTARO_WORKER_TASK")
         .ok()
         .filter(|id| id.parse::<uuid::Uuid>().is_ok());
@@ -884,12 +885,18 @@ fn install_hosts(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs a startup step; on failure, a stale build rebuilds itself and runs the new one instead.
+fn startup<T>(step: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    step().inspect_err(selfupdate::recover)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
+    selfupdate::sweep();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("install-hosts") {
         return install_hosts(&args[1..]);
@@ -897,9 +904,11 @@ async fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("delegate") {
         return delegate(&args[1..]).await;
     }
-    let config = Config::load()?;
-    let directory = config.state_dir()?;
-    let router = Arc::new(Router::new(config)?);
+    let (directory, router) = startup(|| {
+        let config = Config::load()?;
+        Ok((config.state_dir()?, Router::new(config)?))
+    })?;
+    let router = Arc::new(router);
     let bridge = bridge::Bridge::start(directory, router.clone());
     let result = async {
         let baton = Arc::new(baton_app::Baton::load()?);
