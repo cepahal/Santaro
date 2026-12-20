@@ -161,6 +161,9 @@ renders one, otherwise as a window or browser tab) and starts the Baton daemon i
 what it says it opened.
 2. Delegate the work through Santaro instead of doing it directly: use `route_task` for coding \
 tasks and `run_local` for shell commands. Do not run commands yourself.
+   Break the work into small, single-purpose subtasks (one file or concern each) and route each \
+separately, sending small or mechanical ones to the local model (`preferred_model: \"opencode\"`). \
+Route one large task only when it cannot be split, and say why.
 3. Label every run with the `baton` field: set `baton.title` to a short work label, \
 `baton.domain` to the work area when known, reuse one `baton.orchestrator_id` UUID for the whole \
 conversation, and list in `baton.depends_on` the task IDs of earlier runs this one builds on.

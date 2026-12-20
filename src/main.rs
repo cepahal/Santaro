@@ -122,7 +122,7 @@ struct CalibrationRequest {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Delegate a local task to a CLI using the router's quota policy. Use baton to label the run, identify its conversation, and link it to earlier runs it builds on."
+        description = "Delegate a local task to a CLI using the router's quota policy. Split a feature into small, single-purpose subtasks (one file or concern each) and route each separately, sending small or mechanical ones to the local model with preferred_model=\"opencode\"; route one large task only when it cannot be split. Use baton to label each run with a title, identify its conversation with one orchestrator_id, and link it to earlier runs it builds on."
     )]
     async fn route_task(
         &self,
@@ -563,7 +563,11 @@ impl Server {
             concat!(
                 "For this conversation, act strictly as an orchestrator: route all coding, research, ",
                 "implementation, and review work through route_task when I give you a concrete task and ",
-                "a working directory, and do none of the task work yourself. Never run shell commands, ",
+                "a working directory, and do none of the task work yourself. Break every task into small, ",
+                "single-purpose subtasks (one file or concern each) before routing; send small or ",
+                "mechanical ones to the local model (preferred_model=\"opencode\") and keep the larger ",
+                "models for the parts that need them. Route one large task only when it cannot be split, ",
+                "and say why. Never run shell commands, ",
                 "tests, builds, servers, or HTTP checks yourself, with any tool: send every command to ",
                 "run_local (a goal plus the exact commands when you know them; dev servers go in ",
                 "background_commands), and read its summary. If a delegated run reports ",
