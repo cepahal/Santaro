@@ -1,6 +1,6 @@
 # Santaro Router
 
-A local-first Rust MCP server for Claude Desktop. Claude can delegate a task in a chosen directory to Codex, Antigravity, or Claude Code. Classification, quota estimates, and task checkpoints stay on this machine. The CLI backends use their own accounts and provider services.
+A local-first Rust MCP server for any MCP host that orchestrates: Claude Desktop, Claude Code, Codex, or another MCP client. The orchestrating model, whichever it is, can delegate a task in a chosen directory to Codex, Antigravity, or Claude Code. Classification, quota estimates, and task checkpoints stay on this machine. The CLI backends use their own accounts and provider services.
 
 ## Build and configure
 
@@ -12,9 +12,9 @@ The sample uses Codex workspace-write and the headless edit modes of Antigravity
 
 Templates use `stdin_prompt = true` for plain prompt text over stdin or substitute `{prompt}` as one argument, including a `--flag={prompt}` form. The runner launches executables directly. Windows command-line length limits apply to argv prompts such as the sample Antigravity template. To use local LLM classification, start Ollama and run `ollama pull qwen2.5-coder:3b`. A disabled, failed, or slow Ollama request falls back to local keywords. The configurable Ollama URL accepts loopback addresses.
 
-## Claude Desktop setup
+## Host setup
 
-From Claude Desktop, open **Settings → Developer → Edit Config**. The config file lives at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS and `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Merge the `santaro-router` entry into the existing `mcpServers` object, then quit and reopen Claude Desktop. [MCP local server setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+The orchestrator is whichever MCP host drives Santaro: Claude Desktop, Claude Code, Codex, Cursor, or another MCP client. `santaro install-hosts` (below) registers it with every detected host. To add it by hand to Claude Desktop, for example: from Claude Desktop, open **Settings → Developer → Edit Config**. The config file lives at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS and `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Merge the `santaro-router` entry into the existing `mcpServers` object, then quit and reopen Claude Desktop. [MCP local server setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
 
 ### Windows
 
@@ -42,7 +42,7 @@ Replace the checkout location with yours. On Linux, use your MCP client's config
 }
 ```
 
-In a conversation, enable the router in the **+ → Connectors** menu if your client shows a per-chat connector switch. In the **+** menu, open **Add from Santaro Router** and select `delegate_mode`. If your client exposes the tools without the prompt menu, ask Claude to use `route_task` for this conversation and give it the absolute working directory.
+In a conversation, enable the router in the **+ → Connectors** menu if your client shows a per-chat connector switch. In the **+** menu, open **Add from Santaro Router** and select `delegate_mode`. If your client exposes the tools without the prompt menu, ask the orchestrating model to use `route_task` for this conversation and give it the absolute working directory.
 
 `toggle_router(enabled: false)` persists a server-wide pause on new routing and failover. Running attempts can finish. Call it with `true` to resume. The server spawns a backend only when handling an accepted `route_task` call.
 
@@ -66,6 +66,8 @@ SQLite keeps task transitions and raw output chunks in WAL mode; other tools
 read them only through the HTTP feed.
 
 ## Tools
+
+**`route_task` or `run_local`?** `route_task` is for code changes. It starts the `preferred_model` backend, and on a quota limit or unfinished work it fails over to the other CLIs, so it does not keep work on the local model. To keep a change on the local model, pass `preferred_model: "opencode"`; Santaro stops with an error if opencode is not configured rather than picking another CLI. When agy does not finish, Santaro returns the task to the orchestrator to re-split between `opencode` and `claude`. `run_local` is only for shell commands (tests, builds, git status) and never edits code.
 
 | Tool | Inputs and result |
 | --- | --- |
@@ -91,7 +93,7 @@ read them only through the HTTP feed.
 - `src/runner.rs` uses Tokio to read both pipes while the CLI runs. It saves configurable output tails every two seconds by default. Synchronous calls with an MCP progress token receive progress notifications. Background calls return an ID and use polling for subsequent progress. Any buffered output depends on the CLI output format. Quota limits are detected only from stderr and structured CLI error or rate-limit events (never from tool results or assistant text). Delegated prompts request a `SANTARO_STATUS: COMPLETE` or `SANTARO_STATUS: INCOMPLETE` marker in the final answer; the last marker line counts. Incomplete attempts (or empty answers / denied actions without `COMPLETE`) fail over without a cooldown, passing remaining work and a partial-changes warning, and end with task status `incomplete` if no backend completes the work, even when a later attempt fails outright. Completion is read from the backends' JSON output, so a backend configured for plain-text output always reports an empty answer. A quota diagnostic, failure, or timeout sets a backend cooldown and moves to the next eligible CLI. The retry receives the latest stdout tail as diagnostic context.
 - Backends with `run_commands = false` are told not to run shell commands and to list the commands to verify instead; the orchestrator then runs them with `run_local`. When a CLI's permission mode refuses a command anyway (Claude `permission_denied`, agy headless auto-deny, Codex approval rejection), the attempt ends `incomplete` with a `PERMISSION_DENIED:` reason naming the command, so the orchestrator can rerun it with `run_local`.
 - A quota window's percentage is a measurement or it is nothing. The measurements are the CLIs' own readings, Claude's `rate_limit_event` (five-hour and weekly utilization and reset times) from its stream and Codex `rate_limits` from its rollout files under `~/.codex/sessions` (or `CODEX_HOME`), and the percentages a user enters with `calibrate_usage`. A reading is reported as it stands: local estimates are never added on top of it, because the backend's own report already counts the Santaro runs that produced it. A window with no live measurement reports `null` with source `unknown` rather than a percentage of a placeholder capacity; `get_usage_report` and Baton show the source per window. Local estimates still accumulate as `load`, which ranks backends against each other and never makes one unavailable or trips the confirmation gate. Only a measured five-hour window at 100%, or a cooldown, takes a backend out of routing.
-- `src/db.rs` stores state in SQLite WAL mode under `~/.local/share/santaro/state.db` by default. Multiple Claude Desktop connections share one state directory and serialize quota admission. A running attempt reserves estimated usage. Finished attempt charges age out of the five-hour window individually, and each seven-day cycle starts from its first recorded activity or a manual reset. Usage weights cover a turn cost, prompt and stdout bytes, and elapsed time, and the sample capacities are placeholders, so the units mean nothing outside one backend's own history: a single `stream-json` run can charge several times a backend's whole five-hour capacity. That is why they are reported as `load` and never as a percentage. Enter real `/usage` percentages with `calibrate_usage` to give a window an actual figure.
+- `src/db.rs` stores state in SQLite WAL mode under `~/.local/share/santaro/state.db` by default. Multiple MCP host connections (Claude Desktop, Claude Code, Codex, ...) share one state directory and serialize quota admission. A running attempt reserves estimated usage. Finished attempt charges age out of the five-hour window individually, and each seven-day cycle starts from its first recorded activity or a manual reset. Usage weights cover a turn cost, prompt and stdout bytes, and elapsed time, and the sample capacities are placeholders, so the units mean nothing outside one backend's own history: a single `stream-json` run can charge several times a backend's whole five-hour capacity. That is why they are reported as `load` and never as a percentage. Enter real `/usage` percentages with `calibrate_usage` to give a window an actual figure.
 - After all connections close and the router starts again, `get_task_status` exposes the last durable checkpoint and marks interrupted attempts failed. The orchestrator can inspect partial workspace changes and submit a continuation. Automatic failover reuses the workspace, so external CLI side effects can carry forward. Each saved stream is a bounded byte tail, with size and truncation fields returned alongside its decoded text. On Unix, a hard server crash can leave a subprocess running until it exits.
 
 ## Verification
@@ -102,7 +104,7 @@ Backend references [Codex CLI](https://developers.openai.com/codex/cli/reference
 
 ## Baton MCP App
 
-Install Baton and run `baton start` once so it registers. Restart Claude Desktop and invoke the `open_baton` prompt from the chat menu. The launcher starts the Baton daemon if it is absent and reuses a running one.
+Install Baton and run `baton start` once so it registers. Restart your MCP host (Claude Desktop, Claude Code, Codex, ...) and invoke the `open_baton` prompt from the chat menu. The launcher starts the Baton daemon if it is absent and reuses a running one.
 
 Overrides, set in the Santaro MCP server environment: `BATON_MCP_APP_HTML` (the sidebar HTML), `BATON_PORT`, `BATON_DAEMON_ENTRY` plus `BATON_NODE` (a daemon Baton did not register), and `BATON_AUTOSTART=0` to manage the daemon yourself. For automatic team connection, pass the usual `--server` and `--name` arguments in `BATON_AUTOSTART_ARGS` as a JSON array and set `BATON_TOKEN` in the Santaro server environment.
 

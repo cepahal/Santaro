@@ -234,21 +234,40 @@ impl BackendConfig {
 }
 
 impl Config {
-    pub fn load() -> Result<Self> {
-        let path = match env::var_os("SANTARO_CONFIG").or_else(|| env::var_os("LLM_ROUTER_CONFIG"))
-        {
-            Some(path) => PathBuf::from(path),
-            None => {
-                let home = home()?;
-                let config = home.join(".config/santaro/config.toml");
-                let legacy = home.join(".config/llm-router-mcp/config.toml");
-                if !config.exists() && legacy.is_file() {
-                    legacy
-                } else {
-                    config
+    /// The config file this process reads: `SANTARO_CONFIG`, else ~/.config/santaro.
+    pub fn path() -> Result<PathBuf> {
+        Ok(
+            match env::var_os("SANTARO_CONFIG").or_else(|| env::var_os("LLM_ROUTER_CONFIG")) {
+                Some(path) => PathBuf::from(path),
+                None => {
+                    let home = home()?;
+                    let config = home.join(".config/santaro/config.toml");
+                    let legacy = home.join(".config/llm-router-mcp/config.toml");
+                    if !config.exists() && legacy.is_file() {
+                        legacy
+                    } else {
+                        config
+                    }
                 }
-            }
+            },
+        )
+    }
+
+    /// The config path for an error message, naming SANTARO_CONFIG when that chose it.
+    pub fn path_hint() -> String {
+        let source = if env::var_os("SANTARO_CONFIG").is_some() {
+            " (set by SANTARO_CONFIG)"
+        } else {
+            ""
         };
+        match Self::path() {
+            Ok(path) => format!("{}{source}", path.display()),
+            Err(_) => "config path unknown".to_owned(),
+        }
+    }
+
+    pub fn load() -> Result<Self> {
+        let path = Self::path()?;
         let content = fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let config: Self = toml::from_str(&content).context("parsing router config")?;

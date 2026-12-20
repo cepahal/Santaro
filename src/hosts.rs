@@ -164,6 +164,10 @@ tasks and `run_local` for shell commands. Do not run commands yourself.
    Break the work into small, single-purpose subtasks (one file or concern each) and route each \
 separately, sending small or mechanical ones to the local model (`preferred_model: \"opencode\"`). \
 Route one large task only when it cannot be split, and say why.
+   `route_task` can fail over to other CLIs when a backend hits a quota limit or leaves work \
+unfinished; `preferred_model: \"opencode\"` keeps a change on the local model. `run_local` is only \
+for shell commands. If agy does not finish, Santaro hands the task back: re-split it between \
+`opencode` and `claude`.
 3. Label every run with the `baton` field: set `baton.title` to a short work label, \
 `baton.domain` to the work area when known, reuse one `baton.orchestrator_id` UUID for the whole \
 conversation, and list in `baton.depends_on` the task IDs of earlier runs this one builds on.

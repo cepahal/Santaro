@@ -467,14 +467,15 @@ fn unfinished_work_fails_over_without_cooldown() -> Result<()> {
     )?;
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
-    assert_eq!(result["status"], "completed", "{result}");
+    // codex's unfinished work fails over to agy; agy not finishing returns to the orchestrator.
+    assert_eq!(result["status"], "incomplete", "{result}");
     let attempts = result["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["status"], "incomplete");
     assert_eq!(attempts[0]["exit_code"], 0);
     assert_eq!(attempts[0]["reason"], "tests could not run");
+    assert_eq!(attempts[1]["model"], "agy");
     assert_eq!(attempts[1]["status"], "incomplete");
-    assert_eq!(attempts[2]["status"], "completed");
     let report = session.tool("get_usage_report", json!({}))?;
     for model in report["models"].as_array().unwrap() {
         assert!(model["cooldown_until_unix"].is_null(), "{model}");
@@ -494,13 +495,11 @@ fn stays_incomplete_with_reasons_when_no_backend_finishes() -> Result<()> {
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
     assert_eq!(result["status"], "incomplete", "{result}");
-    assert_eq!(result["attempts"][2]["status"], "failed");
     let reason = result["reason"].as_str().unwrap();
     for part in [
         "codex: tests could not run",
         "agy: PERMISSION_DENIED",
-        "Backend produced an empty final answer",
-        "claude: CLI exited",
+        "preferred_model=\"opencode\"",
     ] {
         assert!(reason.contains(part), "{reason}");
     }
@@ -1085,7 +1084,10 @@ fn a_backend_with_no_executable_is_skipped_instead_of_failing_the_task() -> Resu
     let dir = tempfile::tempdir()?;
     let config = config_missing(dir.path(), &["codex"])?;
     let mut session = Session::start_with(&config, json!({}), &sealed_env(dir.path()))?;
-    let result = session.tool("route_task", args(dir.path()))?;
+    // Without preferred_model: asking for a backend that cannot run is a hard stop instead.
+    let mut request = args(dir.path());
+    request.as_object_mut().unwrap().remove("preferred_model");
+    let result = session.tool("route_task", request.clone())?;
     assert_eq!(result["status"], "completed", "{result}");
     let models: Vec<_> = result["attempts"]
         .as_array()
@@ -1099,7 +1101,7 @@ fn a_backend_with_no_executable_is_skipped_instead_of_failing_the_task() -> Resu
     );
 
     // Forcing cannot conjure an executable, so it does not put codex back in the running.
-    let mut forced = args(dir.path());
+    let mut forced = request;
     forced["force_override"] = true.into();
     let result = session.tool("route_task", forced)?;
     assert_eq!(result["status"], "completed", "{result}");
@@ -1112,7 +1114,9 @@ fn no_installed_backend_reports_why_each_one_is_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config_missing(dir.path(), &["codex", "agy", "claude"])?;
     let mut session = Session::start_with(&config, json!({}), &sealed_env(dir.path()))?;
-    let result = session.tool("route_task", args(dir.path()))?;
+    let mut request = args(dir.path());
+    request.as_object_mut().unwrap().remove("preferred_model");
+    let result = session.tool("route_task", request)?;
     assert_eq!(result["status"], "unavailable", "{result}");
     let reason = result["reason"].as_str().unwrap_or_default();
     for model in ["codex", "agy", "claude"] {
@@ -1143,5 +1147,41 @@ fn open_baton_returns_the_app_when_the_client_advertises_mcp_apps() -> Result<()
         !dir.path().join("opened.log").exists(),
         "no fallback expected"
     );
+    Ok(())
+}
+
+#[test]
+fn an_unconfigured_preferred_backend_is_a_hard_stop() -> Result<()> {
+    // The bug: preferred_model "opencode" with no [backends.opencode] silently ran codex.
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let mut session = Session::start(&config)?;
+    let mut request = args(dir.path());
+    request["preferred_model"] = json!("opencode");
+    let result = session.tool("route_task", request)?;
+    assert_eq!(result["status"], "unavailable", "{result}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.contains("preferred_model opencode cannot run"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn an_agy_failure_returns_to_the_orchestrator_with_rerouting_instructions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Success, Fixture::Quota, Fixture::Success],
+        10,
+    )?;
+    let mut session = Session::start(&config)?;
+    let mut request = args(dir.path());
+    request["preferred_model"] = json!("agy");
+    let result = session.tool("route_task", request)?;
+    let attempts = result["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "no other cloud CLI is tried: {result}");
+    assert_eq!(attempts[0]["model"], "agy");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.contains("preferred_model=\"opencode\""), "{reason}");
+    assert!(reason.contains("preferred_model=\"claude\""), "{reason}");
     Ok(())
 }

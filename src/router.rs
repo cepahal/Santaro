@@ -32,6 +32,9 @@ pub struct RouteRequest {
     pub task_hint: Option<Category>,
     /// Try this backend before automatic choices.
     pub preferred_model: Option<Backend>,
+    /// Specific model for the chosen backend (e.g. "gpt-6.2-sol" for codex, "opus" for claude). Passed to the CLI's model flag; ignored by backends that have none.
+    #[serde(default)]
+    pub model_name: Option<String>,
     /// Set only with user confirmation. With preferred_model, that backend is tried first and
     /// its weekly threshold, cooldown and five-hour limit are waived for this one attempt;
     /// without one, the threshold is waived for whichever backend is selected. Later retries go
@@ -63,7 +66,7 @@ pub struct RouteRequest {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatonContext {
-    /// Stable UUID for the Claude conversation. Defaults to this MCP connection's orchestrator.
+    /// Stable UUID for the orchestrator's conversation (any MCP host: Claude, Codex, ...). Defaults to this MCP connection's orchestrator.
     pub orchestrator_id: Option<String>,
     /// IDs from earlier Santaro runs whose work this task uses, reviews, or continues.
     #[serde(default)]
@@ -429,6 +432,18 @@ impl Router {
     ) -> Result<Selection> {
         if !self.db.enabled()? {
             return Ok(Selection::Disabled);
+        }
+        // A backend the caller asked for that cannot run at all is a hard stop: silently
+        // handing the task to another CLI hid an unconfigured opencode behind codex and agy.
+        if let Some(model) = preferred.filter(|model| !tried.contains(model)) {
+            if let Err(reason) = self.binary(model) {
+                return Ok(Selection::Unavailable(format!(
+                    "preferred_model {} cannot run: {reason}. Configure [backends.{}] in {} or route without preferred_model.",
+                    model.name(),
+                    model.name(),
+                    crate::config::Config::path_hint(),
+                )));
+            }
         }
         let mut candidates = self.usage(time)?;
         let affinity = match category {
@@ -1017,6 +1032,10 @@ impl Router {
                     .filter(|_| matches!(model, Backend::Codex | Backend::Claude | Backend::Agy)),
                 account,
                 isolated_from,
+                model_name: request
+                    .model_name
+                    .as_deref()
+                    .filter(|_| request.preferred_model == Some(model)),
             }
             .execute()
             .await?;
@@ -1043,6 +1062,32 @@ impl Router {
                 .attempts
                 .last()
                 .ok_or_else(|| anyhow!("attempt disappeared from database"))?;
+            // agy failing for any reason (quota, unfinished work, a crash) goes back to the
+            // orchestrator rather than on to another cloud CLI: the orchestrator re-splits the
+            // work between the local model and Claude, which it can do better than a blind retry.
+            if model == Backend::Agy && tried.last() == Some(&Backend::Agy) {
+                let why = snapshot
+                    .attempts
+                    .iter()
+                    .map(|attempt| {
+                        format!(
+                            "{}: {}",
+                            attempt.model,
+                            attempt.reason.as_deref().unwrap_or("no reason recorded")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let reason = format!(
+                    "agy did not finish (attempts: {why}). Santaro returned the task instead of failing over. Re-route it yourself: send small or mechanical parts with preferred_model=\"opencode\" (the local model) and the rest with preferred_model=\"claude\". Check the working directory for partial changes first."
+                );
+                let status = if remaining.is_some() || outcome == Outcome::Incomplete {
+                    Outcome::Incomplete.status()
+                } else {
+                    outcome.status()
+                };
+                return Finish::done(status, Some(&reason), None);
+            }
             // A broken backend is a hard stop, not a reason to quietly try another one: a
             // launch failure once rerouted every task to agy for days without anyone noticing.
             // Only quota (RateLimited) and unfinished work (Incomplete) fail over.

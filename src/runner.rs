@@ -114,6 +114,36 @@ pub struct Run<'a> {
     pub account: Option<&'a crate::config::Account>,
     /// The shared directory, when this run works in an isolated worktree of it.
     pub isolated_from: Option<&'a Path>,
+    /// Model for the backend CLI's model flag; set only when this backend was the preferred one.
+    pub model_name: Option<&'a str>,
+}
+
+/// Accepts only `[A-Za-z0-9._:/-]`, 1 to 128 characters.
+pub fn validate_model_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err("model_name must be 1-128 characters from [A-Za-z0-9._:/-]");
+    }
+    Ok(())
+}
+
+/// Adds the backend's model flag; agy has none.
+fn model_args(model: Backend, name: &str, args: &mut Vec<String>) {
+    match model {
+        Backend::Codex => {
+            let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
+            args.splice(at..at, ["-m".to_string(), name.to_string()]);
+        }
+        Backend::Claude | Backend::Opencode => {
+            args.push("--model".into());
+            args.push(name.into());
+        }
+        Backend::Agy => {}
+    }
 }
 
 /// Who a delegated worker is, so its own Santaro calls link back to it in Baton.
@@ -251,6 +281,9 @@ impl Run<'_> {
             .collect();
         if let Some(worker) = delegating {
             worker_args(self.model, worker, &mut args);
+        }
+        if let Some(name) = self.model_name {
+            model_args(self.model, name, &mut args);
         }
         // opencode otherwise resolves its project from its own state, not the working directory.
         if self.model == Backend::Opencode && !args.iter().any(|arg| arg == "--dir") {
@@ -891,6 +924,22 @@ fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_name_becomes_a_cli_flag() {
+        let mut codex = vec!["exec".to_string(), "--json".into(), "prompt".into()];
+        super::model_args(Backend::Codex, "gpt-6.2-sol", &mut codex);
+        assert_eq!(codex, ["exec", "-m", "gpt-6.2-sol", "--json", "prompt"]);
+        let mut claude = vec!["-p".to_string()];
+        super::model_args(Backend::Claude, "opus", &mut claude);
+        assert_eq!(claude, ["-p", "--model", "opus"]);
+        let mut agy = vec!["x".to_string()];
+        super::model_args(Backend::Agy, "m", &mut agy);
+        assert_eq!(agy, ["x"]);
+        assert!(super::validate_model_name("a.b_c:d/e-1").is_ok());
+        assert!(super::validate_model_name("bad name").is_err());
+        assert!(super::validate_model_name(&"a".repeat(129)).is_err());
+    }
+
     #[test]
     fn opencode_answer_is_the_last_messages_text() {
         let mut inspector = StdoutInspector::default();

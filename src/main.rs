@@ -125,7 +125,7 @@ struct CalibrationRequest {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Delegate a local task to a CLI using the router's quota policy. Split a feature into small, single-purpose subtasks (one file or concern each) and route each separately, sending small or mechanical ones to the local model with preferred_model=\"opencode\"; route one large task only when it cannot be split. Use baton to label each run with a title, identify its conversation with one orchestrator_id, and link it to earlier runs it builds on."
+        description = "Delegate a local task to a CLI using the router's quota policy. Split a feature into small, single-purpose subtasks (one file or concern each) and route each separately, sending small or mechanical ones to the local model with preferred_model=\"opencode\"; route one large task only when it cannot be split. Use baton to label each run with a title, identify its conversation with one orchestrator_id, and link it to earlier runs it builds on. route_task vs run_local: route_task is for code changes. It starts the preferred_model backend, and on a quota limit or unfinished work it fails over to other CLIs (codex, then agy or claude), so it is not a way to keep work on the local model. To use only the local model for a code change, pass preferred_model=\"opencode\" (Santaro stops with an error if opencode is not configured, rather than picking another CLI). If agy does not finish, Santaro returns the task to you: split it again between preferred_model=\"opencode\" and preferred_model=\"claude\". run_local is only for shell commands (tests, builds, git status); it never edits code."
     )]
     async fn route_task(
         &self,
@@ -139,6 +139,9 @@ impl Server {
             return Err(invalid(
                 "working_dir must be an absolute path to an existing directory",
             ));
+        }
+        if let Some(name) = &request.model_name {
+            runner::validate_model_name(name).map_err(invalid)?;
         }
         self.check_baton(request.baton.get_or_insert_with(Default::default))?;
         let job = match self.router.start(request).await.map_err(internal)? {
@@ -203,7 +206,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Run shell commands (tests, builds, docker, servers, HTTP checks, git status) in a working directory through the local model. The orchestrator must use this instead of running any command itself. Give a goal and, when known, the exact commands; long-running servers go in background_commands. Returns a short summary and output tails."
+        description = "Run shell commands (tests, builds, docker, servers, HTTP checks, git status) in a working directory through the local model. The orchestrator must use this instead of running any command itself. Give a goal and, when known, the exact commands; long-running servers go in background_commands. Returns a short summary and output tails. Not for code changes: those go to route_task (preferred_model=\"opencode\" keeps them on the local model)."
     )]
     async fn run_local(
         &self,
@@ -284,7 +287,7 @@ impl Server {
         value(json!({
             "models": inventory.models,
             "errors": inventory.errors,
-            "configured": { "classifier": classifier, "run_local": local },
+            "configured": { "classifier": classifier, "run_local": local, "config_file": crate::config::Config::path_hint() },
         }))
     }
 
@@ -668,7 +671,8 @@ impl ServerHandler for Server {
         .with_instructions({
             let mut text = concat!(
                 "Route work only when requested. Use delegate_mode to opt in per chat. ",
-                "When orchestrating, never run commands yourself: use run_local for every shell command."
+                "When orchestrating, never run commands yourself: use run_local for every shell command. ",
+                "Code changes go to route_task, which can fail over to other CLIs; preferred_model=\"opencode\" keeps a change on the local model."
             )
             .to_owned();
             if let Some(warning) = version::warning() {
@@ -867,6 +871,7 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         working_dir: dir,
         task_hint: None,
         preferred_model: model,
+        model_name: None,
         force_override: false,
         async_mode: false,
         baton: Some(router::BatonContext {

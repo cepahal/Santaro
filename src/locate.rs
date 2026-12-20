@@ -25,6 +25,8 @@ pub struct Probe<'a> {
     pub var: &'a dyn Fn(&str) -> Option<OsString>,
     /// Whether this path is a file that can be launched.
     pub is_file: &'a dyn Fn(&Path) -> bool,
+    /// The entries of a directory (empty when it cannot be read).
+    pub list_dir: &'a dyn Fn(&Path) -> Vec<PathBuf>,
     /// Whether this executable accepts `args`: `Some(stderr)` names what it refused.
     pub rejects: &'a dyn Fn(&Path, &[String]) -> Option<String>,
 }
@@ -70,7 +72,15 @@ fn known_homes(model: Backend, probe: &Probe) -> Vec<PathBuf> {
     let name = model.name();
     let mut dirs = Vec::new();
     if model == Backend::Codex {
-        // The Codex desktop app ships a CLI inside its own home, outside PATH.
+        // The Codex Store app keeps a complete CLI (codex.exe plus its helper executables) in
+        // its package's app\resources. The versioned folder changes on every update, so the
+        // newest one is found here instead of being pinned in the config.
+        if cfg!(windows) {
+            dirs.extend(codex_store_resources(probe));
+        }
+        // The Codex desktop app also copies a CLI into its own home, outside PATH. The
+        // .sandbox-bin copy is the bare codex.exe without its helpers, so it only passes
+        // `complete()` if they were copied too.
         if let Some(codex) = probe.dir("CODEX_HOME", ".codex") {
             dirs.push(codex.join(".sandbox-bin"));
             dirs.push(codex.join("plugins/.plugin-appserver"));
@@ -109,6 +119,46 @@ fn known_homes(model: Backend, probe: &Probe) -> Vec<PathBuf> {
     dirs
 }
 
+/// `app\resources` of every installed `OpenAI.Codex_<version>_...` Store package, newest first.
+fn codex_store_resources(probe: &Probe) -> Vec<PathBuf> {
+    let Some(program_files) = (probe.var)("ProgramFiles").filter(|value| !value.is_empty()) else {
+        return Vec::new();
+    };
+    let mut packages: Vec<(Vec<u64>, PathBuf)> = (probe.list_dir)(&PathBuf::from(program_files).join("WindowsApps"))
+        .into_iter()
+        .filter_map(|dir| {
+            // Windows paths are case-insensitive.
+            let name = dir.file_name()?.to_str()?.to_lowercase();
+            let version = name.strip_prefix("openai.codex_")?.split('_').next()?.to_owned();
+            let parts = version.split('.').map(str::parse).collect::<Result<Vec<u64>, _>>().ok()?;
+            Some((parts, dir.join("app").join("resources")))
+        })
+        .collect();
+    packages.sort_by(|a, b| b.0.cmp(&a.0));
+    packages.into_iter().map(|(_, dir)| dir).collect()
+}
+
+/// Helper executables a CLI needs beside it. Codex on Windows starts `codex-code-mode-host.exe`
+/// from its own folder for every tool call; a codex.exe copied alone launches, passes `--help`,
+/// then fails each tool call with "host executable was not found".
+fn missing_helpers(model: Backend, binary: &Path, probe: &Probe) -> Option<String> {
+    // Only the native codex.exe needs them: an npm `codex.cmd` shim runs its own package, and a
+    // configured wrapper of another name is the user's choice.
+    let native = binary
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"));
+    if model != Backend::Codex || !cfg!(windows) || !native {
+        return None;
+    }
+    let dir = binary.parent()?;
+    let missing: Vec<&str> = ["codex-code-mode-host.exe", "codex-command-runner.exe"]
+        .into_iter()
+        .filter(|helper| !(probe.is_file)(&dir.join(helper)))
+        .collect();
+    (!missing.is_empty()).then(|| format!("{} not beside it", missing.join(" and ")))
+}
+
 /// The subcommand and long flags the config launches this backend with. A binary that does not
 /// accept them is the wrong program, whatever its name is.
 fn required_args(config: &BackendConfig) -> Vec<String> {
@@ -140,16 +190,23 @@ pub fn locate(
     config: &BackendConfig,
     probe: &Probe,
 ) -> std::result::Result<PathBuf, String> {
+    let mut refused = Vec::new();
     if (probe.is_file)(&config.binary) {
-        return Ok(config.binary.clone());
+        match missing_helpers(model, &config.binary, probe) {
+            None => return Ok(config.binary.clone()),
+            Some(reason) => refused.push(format!("{} ({reason})", config.binary.display())),
+        }
     }
     let name = model.name();
     let searched: Vec<PathBuf> = std::env::split_paths(probe.path)
         .chain(known_homes(model, probe))
         .flat_map(|dir| named(&dir, name))
         .collect();
-    let mut refused = Vec::new();
     for candidate in searched.iter().filter(|path| (probe.is_file)(path)) {
+        if let Some(reason) = missing_helpers(model, candidate, probe) {
+            refused.push(format!("{} ({reason})", candidate.display()));
+            continue;
+        }
         match (probe.rejects)(candidate, &required_args(config)) {
             None => return Ok(candidate.clone()),
             Some(reason) => refused.push(format!("{} ({reason})", candidate.display())),
@@ -167,7 +224,7 @@ fn unavailable(model: Backend, config: &BackendConfig, refused: &[String]) -> St
         );
     }
     format!(
-        "{name}'s configured binary {configured} does not exist, and the `{name}` executables Santaro found do not accept the arguments the config launches it with: {}. Set [backends.{name}].binary to a CLI build that does.",
+        "{name}'s configured binary {configured} is missing or unusable, and the `{name}` executables Santaro found do not accept the arguments the config launches it with: {}. Set [backends.{name}].binary to a CLI build that does.",
         refused.join("; ")
     )
 }
@@ -204,6 +261,11 @@ pub fn resolve_all(
 ) -> Vec<(Backend, std::result::Result<PathBuf, String>)> {
     let var = |key: &str| std::env::var_os(key);
     let is_file = |path: &Path| path.is_file();
+    let list_dir = |path: &Path| {
+        std::fs::read_dir(path)
+            .map(|entries| entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect())
+            .unwrap_or_default()
+    };
     config
         .models()
         .into_iter()
@@ -216,6 +278,7 @@ pub fn resolve_all(
                 path: child_path,
                 var: &var,
                 is_file: &is_file,
+                list_dir: &list_dir,
                 rejects: &rejects,
             };
             (model, locate(model, backend, &probe))
@@ -255,6 +318,20 @@ mod tests {
         working: HashSet<String>,
     }
 
+    /// A codex.exe with the helper executables Codex needs beside it on Windows.
+    fn bundle(cli: &str) -> Vec<String> {
+        let dir = cli.rsplit_once('/').map_or("", |(dir, _)| dir);
+        vec![
+            cli.to_owned(),
+            format!("{dir}/codex-code-mode-host.exe"),
+            format!("{dir}/codex-command-runner.exe"),
+        ]
+    }
+
+    fn refs(files: &[String]) -> Vec<&str> {
+        files.iter().map(String::as_str).collect()
+    }
+
     impl World {
         fn new(files: &[&str], working: &[&str], vars: &[(&str, &str)]) -> Self {
             Self {
@@ -265,6 +342,21 @@ mod tests {
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
             }
+        }
+
+        /// Directories directly under `dir`, derived from the known files.
+        fn list(&self, dir: &Path) -> Vec<PathBuf> {
+            let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/").to_lowercase());
+            let mut found: Vec<PathBuf> = self
+                .files
+                .iter()
+                .filter_map(|file| file.strip_prefix(&prefix))
+                .filter_map(|rest| rest.split('/').next())
+                .map(|child| PathBuf::from(format!("{prefix}{child}")))
+                .collect();
+            found.sort();
+            found.dedup();
+            found
         }
 
         fn locate(&self, path: &str) -> std::result::Result<PathBuf, String> {
@@ -279,10 +371,12 @@ mod tests {
             let rejects = |p: &Path, _: &[String]| {
                 (!self.working.contains(&key(p))).then(|| "no exec subcommand".to_owned())
             };
+            let list_dir = |p: &Path| self.list(p);
             let probe = Probe {
                 path: OsStr::new(path),
                 var: &var,
                 is_file: &is_file,
+                list_dir: &list_dir,
                 rejects: &rejects,
             };
             super::locate(Backend::Codex, &codex(), &probe)
@@ -304,10 +398,12 @@ mod tests {
             let rejects = |p: &Path, _: &[String]| {
                 (!self.working.contains(&key(p))).then(|| "refused".to_owned())
             };
+            let list_dir = |p: &Path| self.list(p);
             let probe = Probe {
                 path: OsStr::new(""),
                 var: &var,
                 is_file: &is_file,
+                list_dir: &list_dir,
                 rejects: &rejects,
             };
             super::locate(model, config, &probe)
@@ -347,7 +443,8 @@ mod tests {
 
     #[test]
     fn a_configured_binary_that_exists_is_used_as_is() {
-        let world = World::new(&["/gone/codex.exe"], &[], &[]);
+        let files = bundle("/gone/codex.exe");
+        let world = World::new(&refs(&files), &[], &[]);
         assert_eq!(
             world.locate("").unwrap(),
             PathBuf::from("/gone/codex.exe"),
@@ -358,7 +455,8 @@ mod tests {
     #[test]
     fn a_stale_store_path_falls_back_to_the_codex_home_cli() {
         let cli = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
-        let world = World::new(&[cli], &[cli], &[("USERPROFILE", "C:/u/grant")]);
+        let files = bundle(cli);
+        let world = World::new(&refs(&files), &[cli], &[("USERPROFILE", "C:/u/grant")]);
         assert_eq!(world.locate("C:/nowhere").unwrap(), PathBuf::from(cli));
     }
 
@@ -366,8 +464,10 @@ mod tests {
     fn path_wins_over_the_install_directories_and_tries_every_extension() {
         let on_path = "C:/tools/codex.cmd";
         let home = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
+        let mut files = bundle(on_path);
+        files.extend(bundle(home));
         let world = World::new(
-            &[on_path, home],
+            &refs(&files),
             &[on_path, home],
             &[("USERPROFILE", "C:/u/grant")],
         );
@@ -378,8 +478,9 @@ mod tests {
     #[test]
     fn codex_home_overrides_the_default_location() {
         let cli = "D:/codex-home/.sandbox-bin/codex.exe";
+        let files = bundle(cli);
         let world = World::new(
-            &[cli],
+            &refs(&files),
             &[cli],
             &[
                 ("USERPROFILE", "C:/u/grant"),
@@ -392,7 +493,8 @@ mod tests {
     #[test]
     fn an_npm_global_install_is_found() {
         let cli = "C:/u/grant/AppData/Roaming/npm/codex.cmd";
-        let world = World::new(&[cli], &[cli], &[("USERPROFILE", "C:/u/grant")]);
+        let files = bundle(cli);
+        let world = World::new(&refs(&files), &[cli], &[("USERPROFILE", "C:/u/grant")]);
         assert_eq!(world.locate("").unwrap(), PathBuf::from(cli));
     }
 
@@ -400,7 +502,8 @@ mod tests {
     fn a_stub_that_does_not_take_exec_is_refused_and_named() {
         // The Store package alias is a zero-byte launcher: it exists and cannot run `codex exec`.
         let stub = "C:/u/grant/AppData/Local/Microsoft/WindowsApps/codex.exe";
-        let world = World::new(&[stub], &[], &[("USERPROFILE", "C:/u/grant")]);
+        let files = bundle(stub);
+        let world = World::new(&refs(&files), &[], &[("USERPROFILE", "C:/u/grant")]);
         let error = world
             .locate("C:/u/grant/AppData/Local/Microsoft/WindowsApps")
             .unwrap_err();
@@ -416,11 +519,46 @@ mod tests {
     fn a_working_binary_later_on_path_beats_a_refused_one() {
         let stub = "C:/stubs/codex.exe";
         let real = "C:/real/codex.exe";
-        let world = World::new(&[stub, real], &[real], &[]);
+        let mut files = bundle(stub);
+        files.extend(bundle(real));
+        let world = World::new(&refs(&files), &[real], &[]);
         assert_eq!(
             world.locate("C:/stubs;C:/real").unwrap(),
             PathBuf::from(real)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_codex_copied_without_its_helpers_is_refused_for_the_store_bundle() {
+        // The bug: ~/.codex/.sandbox-bin holds codex.exe alone. It runs `exec --help`, then
+        // fails every tool call with "codex-code-mode-host.exe: host executable was not found".
+        let lone = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
+        let old = "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.4107.0_x64__2p2nqsd0c76g0/app/resources/codex.exe";
+        let new = "C:/Program Files/WindowsApps/OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0/app/resources/codex.exe";
+        let mut files = vec![lone.to_owned()];
+        files.extend(bundle(old));
+        files.extend(bundle(new));
+        let world = World::new(
+            &refs(&files),
+            &[lone, old, new],
+            &[("USERPROFILE", "C:/u/grant"), ("ProgramFiles", "C:/Program Files")],
+        );
+        let found = world.locate("").unwrap();
+        assert_eq!(
+            found.to_string_lossy().replace('\\', "/").to_lowercase(),
+            new.to_lowercase(),
+            "the newest complete Store bundle wins"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lone_codex_is_refused_and_the_reason_names_the_missing_helper() {
+        let lone = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
+        let world = World::new(&[lone], &[lone], &[("USERPROFILE", "C:/u/grant")]);
+        let error = world.locate("").unwrap_err();
+        assert!(error.contains("codex-code-mode-host.exe"), "{error}");
     }
 
     #[test]

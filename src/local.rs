@@ -1,6 +1,6 @@
 //! `run_local`: shell work for the orchestrator, driven by a small local model.
 //!
-//! The orchestrator (Claude Desktop) never runs commands itself. It states a
+//! The orchestrator (whichever host model drives Santaro: Claude, Codex, or another MCP client) never runs commands itself. It states a
 //! goal, optionally with the exact commands, and a local Ollama model picks and
 //! runs one command at a time, then summarizes. Every step is saved like a
 //! backend attempt (model `local`), so Baton shows the run under My Sessions.
