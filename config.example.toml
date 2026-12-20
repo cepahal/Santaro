@@ -16,8 +16,8 @@ output_bytes_per_stream = 65536
 [classifier]
 enabled = true
 endpoint = "http://127.0.0.1:11434"
-model = "qwen2.5-coder:3b"
-timeout_ms = 1500
+model = "qwen3.5:2b"
+timeout_ms = 15000
 
 # Capacities and weights are placeholders in local estimate units.
 # Tune to observed use with calibrate_usage.

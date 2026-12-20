@@ -160,9 +160,19 @@ fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> Stri
         worker.targets(model)
     );
     if model == Backend::Agy {
-        let exe = std::env::current_exe()
+        // `delegate` is a router subcommand, so agy calls the router build itself.
+        let exe = std::env::var_os("SANTARO_LAUNCHER")
+            .map(|launcher| {
+                std::path::PathBuf::from(launcher).with_file_name(if cfg!(windows) {
+                    "santaro-router.exe"
+                } else {
+                    "santaro-router"
+                })
+            })
+            .filter(|path| path.is_file())
+            .or_else(|| std::env::current_exe().ok())
             .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "santaro-router".into());
+            .unwrap_or_else(|| "santaro-router".into());
         let dir = working_dir.display();
         return format!(
             "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model opencode|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
@@ -569,7 +579,7 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
 
 /// Adds this router as an MCP server to a Codex or Claude command line.
 fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = crate::discovery::launcher_exe() else {
         return;
     };
     let exe = exe.to_string_lossy().into_owned();

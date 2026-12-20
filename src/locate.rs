@@ -76,6 +76,18 @@ fn known_homes(model: Backend, probe: &Probe) -> Vec<PathBuf> {
             dirs.push(codex.join("plugins/.plugin-appserver"));
         }
     }
+    if model == Backend::Agy && cfg!(windows) {
+        // agy's installer puts itself in %LOCALAPPDATA%\agy\bin and may not add it to PATH.
+        if let Some(local) = probe.dir("LOCALAPPDATA", "AppData/Local") {
+            dirs.push(local.join("agy/bin"));
+        }
+    }
+    if model == Backend::Claude
+        && let Some(home) = probe.home()
+    {
+        // Claude Code's local (non-global) install.
+        dirs.push(home.join(".claude/local"));
+    }
     if let Some(home) = probe.home() {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join("bin"));
@@ -275,6 +287,62 @@ mod tests {
             };
             super::locate(Backend::Codex, &codex(), &probe)
         }
+
+        fn locate_as(
+            &self,
+            model: Backend,
+            config: &BackendConfig,
+        ) -> std::result::Result<PathBuf, String> {
+            let var = |key: &str| {
+                self.vars
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| OsString::from(value))
+            };
+            let key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_lowercase();
+            let is_file = |p: &Path| self.files.contains(&key(p));
+            let rejects = |p: &Path, _: &[String]| {
+                (!self.working.contains(&key(p))).then(|| "refused".to_owned())
+            };
+            let probe = Probe {
+                path: OsStr::new(""),
+                var: &var,
+                is_file: &is_file,
+                rejects: &rejects,
+            };
+            super::locate(model, config, &probe)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stale_agy_path_falls_back_to_its_localappdata_install() {
+        let cli = "C:/u/grant/AppData/Local/agy/bin/agy.exe";
+        let world = World::new(&[cli], &[cli], &[("USERPROFILE", "C:/u/grant")]);
+        let config = backend("/gone/agy.exe", &["--print={prompt}"]);
+        assert_eq!(
+            world.locate_as(Backend::Agy, &config).unwrap(),
+            PathBuf::from(cli)
+        );
+    }
+
+    #[test]
+    fn a_stale_claude_path_falls_back_to_its_local_install() {
+        let cli = if cfg!(windows) {
+            "C:/u/grant/.claude/local/claude.exe"
+        } else {
+            "C:/u/grant/.claude/local/claude"
+        };
+        let world = World::new(
+            &[cli],
+            &[cli],
+            &[("USERPROFILE", "C:/u/grant"), ("HOME", "C:/u/grant")],
+        );
+        let config = backend("/gone/claude.exe", &["--print"]);
+        assert_eq!(
+            world.locate_as(Backend::Claude, &config).unwrap(),
+            PathBuf::from(cli)
+        );
     }
 
     #[test]

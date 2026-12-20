@@ -10,11 +10,14 @@ mod discovery;
 mod hosts;
 mod local;
 mod locate;
+mod models;
 mod observed;
 mod router;
 mod runner;
 mod selfupdate;
 mod token_usage;
+mod unlock;
+mod version;
 mod workspace;
 
 use config::{Backend, Config};
@@ -257,6 +260,32 @@ impl Server {
                 .await
                 .map_err(internal)?,
         )
+    }
+
+    #[tool(
+        description = "List the local models this machine can run: Ollama models, models on loopback OpenAI-compatible servers (Magnitude and other opencode providers), and loose .gguf files no server offers yet (with how to import them). Also checks the configured classifier and run_local models; errors lists any source that could not be read."
+    )]
+    async fn list_models(&self) -> Result<CallToolResult, ErrorData> {
+        let config = self.router.config();
+        let inventory = models::discover(config).await;
+        let check =
+            |model: &str, setting: &str| match models::require_ollama(&inventory, model, setting) {
+                Ok(()) => json!({ "model": model, "ok": true }),
+                Err(error) => json!({ "model": model, "ok": false, "error": format!("{error:#}") }),
+            };
+        let classifier = config
+            .classifier
+            .enabled
+            .then(|| check(&config.classifier.model, "[classifier].model"));
+        let local = config
+            .local
+            .enabled
+            .then(|| check(&config.local.model, "[local].model"));
+        value(json!({
+            "models": inventory.models,
+            "errors": inventory.errors,
+            "configured": { "classifier": classifier, "run_local": local },
+        }))
     }
 
     #[tool(
@@ -636,10 +665,17 @@ impl ServerHandler for Server {
             Implementation::new("santaro-router", env!("CARGO_PKG_VERSION"))
                 .with_title("Santaro Router"),
         )
-        .with_instructions(concat!(
-            "Route work only when requested. Use delegate_mode to opt in per chat. ",
-            "When orchestrating, never run commands yourself: use run_local for every shell command."
-        ))
+        .with_instructions({
+            let mut text = concat!(
+                "Route work only when requested. Use delegate_mode to opt in per chat. ",
+                "When orchestrating, never run commands yourself: use run_local for every shell command."
+            )
+            .to_owned();
+            if let Some(warning) = version::warning() {
+                text = format!("{warning}\n\n{text}");
+            }
+            text
+        })
     }
 }
 
@@ -741,19 +777,31 @@ fn runner(router: &Router) -> local::Local<'_> {
     }
 }
 
+/// A tool result. A version mismatch rides along on every one, so the model calling Santaro
+/// sees it with the result instead of in a log nobody reads.
 fn value<T: Serialize>(value: T) -> Result<CallToolResult, ErrorData> {
-    Ok(CallToolResult::structured(
-        serde_json::to_value(value).map_err(internal)?,
-    ))
+    let mut value = serde_json::to_value(value).map_err(internal)?;
+    if let Some(warning) = version::warning()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("santaro_warning".into(), json!(warning));
+    }
+    Ok(CallToolResult::structured(value))
 }
 
 fn invalid(message: &'static str) -> ErrorData {
     ErrorData::invalid_params(message, None)
 }
 
+/// A tool failure with its message, so the caller sees what broke and how to fix it.
 fn internal(error: impl std::fmt::Display) -> ErrorData {
-    tracing::error!(%error, "Router tool failed");
-    ErrorData::internal_error("Router operation failed. Check the server log.", None)
+    let mut message = format!("{error:#}");
+    if let Some(warning) = version::warning() {
+        message.push_str("\n\n");
+        message.push_str(&warning);
+    }
+    tracing::error!(error = %message, "Router tool failed");
+    ErrorData::internal_error(message, None)
 }
 
 /// `santaro-router delegate`: route one task from a shell and print its digest. agy uses this,
@@ -873,7 +921,7 @@ fn install_hosts(args: &[String]) -> anyhow::Result<()> {
         home,
         appdata: std::env::var_os("APPDATA").map(std::path::PathBuf::from),
         os: hosts::Os::current(),
-        exe: std::env::current_exe()?,
+        exe: discovery::launcher_exe()?,
         dry_run,
         claude: find_on_path(&["claude.exe", "claude.cmd", "claude"]),
     };
@@ -887,6 +935,42 @@ fn install_hosts(args: &[String]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// A host that still launches `santaro-router` directly gets the `santaro` launcher anyway, so
+/// every host reloads new builds in place without editing its config. Returns the launcher's
+/// exit code, or `None` to serve directly: when this already is a launcher's router, when
+/// `SANTARO_NO_LAUNCHER` is set, or when no launcher was built next to this router.
+fn hand_off_to_launcher() -> Option<i32> {
+    if std::env::var_os("SANTARO_LAUNCHER").is_some()
+        || std::env::var_os("SANTARO_NO_LAUNCHER").is_some()
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let launcher = exe.with_file_name(if cfg!(windows) {
+        "santaro.exe"
+    } else {
+        "santaro"
+    });
+    if !launcher.is_file() {
+        return None;
+    }
+    // Free target/release/santaro-router.exe for cargo while this process waits.
+    if let Err(error) = unlock::unlock_self() {
+        tracing::warn!(%error, "Could not move the running router aside; cargo cannot replace it until it exits");
+    }
+    let status = std::process::Command::new(&launcher)
+        .args(std::env::args_os().skip(1))
+        .env("SANTARO_WORKER", &exe)
+        .status();
+    match status {
+        Ok(status) => Some(status.code().unwrap_or(1)),
+        Err(error) => {
+            tracing::error!(%error, launcher = %launcher.display(), "Could not start the santaro launcher");
+            Some(1)
+        }
+    }
 }
 
 /// Runs a startup step; on failure, a stale build rebuilds itself and runs the new one instead.
@@ -907,6 +991,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("delegate") {
         return delegate(&args[1..]).await;
+    }
+    if let Some(code) = hand_off_to_launcher() {
+        std::process::exit(code);
     }
     let (directory, router) = startup(|| {
         let config = Config::load()?;

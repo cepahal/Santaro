@@ -47,7 +47,39 @@ pub struct Config {
     pub classifier: ClassifierConfig,
     #[serde(default)]
     pub local: LocalConfig,
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
     pub backends: Backends,
+}
+
+/// Where `list_models` looks for local models besides Ollama.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    /// Folders scanned for loose `.gguf` files. Empty means the home folder (two levels),
+    /// `~/models`, and LM Studio's model folders.
+    pub model_dirs: Vec<PathBuf>,
+    /// Extra OpenAI-compatible loopback servers (`url` is the `/v1` base).
+    pub openai: Vec<OpenAiServerConfig>,
+    /// Also query every loopback provider in `~/.config/opencode/opencode.json`.
+    pub opencode_providers: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            model_dirs: Vec::new(),
+            openai: Vec::new(),
+            opencode_providers: true,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiServerConfig {
+    pub url: String,
+    pub api_key: Option<String>,
 }
 
 /// The local model that runs shell commands for the orchestrator (`run_local`).
@@ -131,8 +163,8 @@ impl Default for ClassifierConfig {
         Self {
             enabled: true,
             endpoint: "http://127.0.0.1:11434".into(),
-            model: "qwen2.5-coder:3b".into(),
-            timeout_ms: 1500,
+            model: "qwen3.5:2b".into(),
+            timeout_ms: 15000,
         }
     }
 }

@@ -336,7 +336,7 @@ impl Router {
         }
         let category = match request.task_hint {
             Some(hint) => hint,
-            None => self.classifier.classify(&request.prompt).await,
+            None => self.classifier.classify(&request.prompt).await?,
         };
         let _guard = self.db.lock_admission()?;
         let time = now();
@@ -703,7 +703,8 @@ impl Router {
             .filter(|value| *value > 0)
             .unwrap_or(2);
         let running = self.db.running_attempts(Backend::Opencode.name())?;
-        Ok((running >= max).then(|| format!("waiting for an OpenCode slot ({running}/{max} running)")))
+        Ok((running >= max)
+            .then(|| format!("waiting for an OpenCode slot ({running}/{max} running)")))
     }
 
     /// Whether a task this one depends on is still unfinished.
@@ -753,7 +754,8 @@ impl Router {
                     queued = true;
                 }
                 if !logged {
-                    self.db.claim_event(id, "claim.waiting", &[], Some(&reason))?;
+                    self.db
+                        .claim_event(id, "claim.waiting", &[], Some(&reason))?;
                     logged = true;
                 }
                 tokio::select! {
@@ -1041,6 +1043,39 @@ impl Router {
                 .attempts
                 .last()
                 .ok_or_else(|| anyhow!("attempt disappeared from database"))?;
+            // A broken backend is a hard stop, not a reason to quietly try another one: a
+            // launch failure once rerouted every task to agy for days without anyone noticing.
+            // Only quota (RateLimited) and unfinished work (Incomplete) fail over.
+            if matches!(outcome, Outcome::Failed | Outcome::TimedOut) {
+                let attempts = snapshot
+                    .attempts
+                    .iter()
+                    .map(|attempt| {
+                        format!(
+                            "{}: {}",
+                            attempt.model,
+                            attempt.reason.as_deref().unwrap_or("no reason recorded")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let reason = format!(
+                    "{} {}. Santaro stopped instead of failing over; fix this and retry, or pass preferred_model to use another backend. Attempts: {attempts}",
+                    last.model,
+                    if outcome == Outcome::TimedOut {
+                        "timed out"
+                    } else {
+                        "failed"
+                    },
+                );
+                // Work an earlier attempt left unfinished stays visible in the status.
+                let status = if remaining.is_some() {
+                    Outcome::Incomplete.status()
+                } else {
+                    outcome.status()
+                };
+                return Finish::done(status, Some(&reason), None);
+            }
             let cut = last
                 .stdout
                 .ceil_char_boundary(last.stdout.len().saturating_sub(4096));

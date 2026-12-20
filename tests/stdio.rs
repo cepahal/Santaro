@@ -32,6 +32,8 @@ impl Session {
             listener.local_addr()?.port()
         };
         let mut command = Command::new(env!("CARGO_BIN_EXE_santaro-router"));
+        // Serve directly: the launcher has its own test.
+        command.env("SANTARO_NO_LAUNCHER", "1");
         command.env("BATON_PORT", closed.to_string()).env(
             "SANTARO_URL_OPENER",
             format!("record:{}", config.with_file_name("opened.log").display()),
@@ -258,6 +260,10 @@ fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
         ("USERPROFILE", dir.to_string_lossy().into_owned()),
         ("HOME", dir.to_string_lossy().into_owned()),
         (
+            "LOCALAPPDATA",
+            dir.join("local").to_string_lossy().into_owned(),
+        ),
+        (
             "npm_config_prefix",
             dir.join("npm").to_string_lossy().into_owned(),
         ),
@@ -309,9 +315,10 @@ fn discovers_tools_and_prompt_and_enforces_weekly_gate() -> Result<()> {
         .iter()
         .map(|entry| entry["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     for tool in [
         "route_task",
+        "list_models",
         "run_local",
         "get_task_status",
         "wait_for_tasks",
@@ -405,31 +412,48 @@ fn discovers_tools_and_prompt_and_enforces_weekly_gate() -> Result<()> {
 }
 
 #[test]
-fn retries_failure_and_quota_error_then_spills_to_claude() -> Result<()> {
+fn a_failed_backend_stops_the_task_instead_of_failing_over() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config(
         dir.path(),
-        [Fixture::Fail, Fixture::Quota, Fixture::Success],
+        [Fixture::Fail, Fixture::Success, Fixture::Success],
+        10,
+    )?;
+    let mut session = Session::start(&config)?;
+    let result = session.tool("route_task", args(dir.path()))?;
+    assert_eq!(result["status"], "failed", "{result}");
+    let attempts = result["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{result}");
+    assert_eq!(attempts[0]["model"], "codex");
+    assert_eq!(attempts[0]["exit_code"], 23);
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("stopped instead of failing over"),
+        "{reason}"
+    );
+    assert!(reason.contains("codex: CLI exited"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn a_quota_error_still_spills_to_the_next_backend() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Quota, Fixture::Success, Fixture::Success],
         10,
     )?;
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
     assert_eq!(result["status"], "completed", "{result}");
     let attempts = result["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 3);
-    assert_eq!(attempts[0]["exit_code"], 23);
-    assert!(
-        attempts[0]["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("first checkpoint")
-    );
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["model"], "codex");
+    assert_eq!(attempts[0]["exit_code"], 29);
+    assert_eq!(attempts[0]["reason"], "CLI reported a rate or quota limit");
     assert_eq!(attempts[1]["model"], "agy");
-    assert_eq!(attempts[1]["exit_code"], 29);
-    assert_eq!(attempts[1]["reason"], "CLI reported a rate or quota limit");
-    assert_eq!(attempts[2]["model"], "claude");
     let report = session.tool("get_usage_report", json!({}))?;
-    assert!(report["models"][1]["cooldown_until_unix"].is_number());
+    assert!(report["models"][0]["cooldown_until_unix"].is_number());
     Ok(())
 }
 
@@ -493,9 +517,10 @@ fn quota_words_in_tool_output_are_not_a_rate_limit() -> Result<()> {
     )?;
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
-    assert_eq!(result["status"], "completed", "{result}");
+    // A plain failure, not a rate limit: it stops the task rather than spilling over.
+    assert_eq!(result["status"], "failed", "{result}");
     let attempts = result["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts.len(), 1);
     assert!(
         attempts[0]["reason"]
             .as_str()
@@ -503,10 +528,6 @@ fn quota_words_in_tool_output_are_not_a_rate_limit() -> Result<()> {
             .starts_with("CLI exited"),
         "{result}"
     );
-    assert_eq!(attempts[1]["model"], "agy");
-    assert_eq!(attempts[1]["status"], "completed");
-    let report = session.tool("get_usage_report", json!({}))?;
-    assert!(report["models"][1]["cooldown_until_unix"].is_null());
     Ok(())
 }
 
@@ -607,7 +628,7 @@ fn balances_general_work_by_the_busier_window() -> Result<()> {
 }
 
 #[test]
-fn streams_progress_and_gates_failover_after_timeout() -> Result<()> {
+fn streams_progress_and_stops_after_timeout() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config(
         dir.path(),
@@ -625,8 +646,9 @@ fn streams_progress_and_gates_failover_after_timeout() -> Result<()> {
         }),
     )?;
     let result = &response["structuredContent"];
-    assert_eq!(result["status"], "confirmation_required", "{result}");
-    assert_eq!(result["confirmation"]["model"], "agy");
+    // A timeout is a hard stop: no failover, so agy's weekly gate is never reached.
+    assert_eq!(result["status"], "timed_out", "{result}");
+    assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(result["attempts"][0]["status"], "timed_out");
     assert!(
         result["attempts"][0]["stdout"]

@@ -33,7 +33,7 @@ pub async fn brief(config: &Config, title: &str, digest: &str) -> Option<String>
     if !config.local.enabled {
         return None;
     }
-    let model = Model::new(config).ok()?;
+    let model = Model::new(config, None).ok()?;
     let messages = [
         json!({ "role": "system", "content": "You monitor a coding agent for its supervisor. From the digest of its latest activity and errors, say in at most two short sentences what it is doing now and whether it looks stuck, erroring, or on track. Plain text, no preamble." }),
         json!({ "role": "user", "content": format!("Task: {title}\n\n{digest}") }),
@@ -82,6 +82,8 @@ pub struct LocalRequest {
     pub background_commands: Vec<String>,
     /// Upper bound on model-chosen steps (default from config, at most 40).
     pub max_steps: Option<u32>,
+    /// Ollama model to drive this run (default `[local].model`). list_models shows what is installed.
+    pub model: Option<String>,
     /// Start the run and return its task ID for get_task_status polling.
     #[serde(default)]
     pub async_mode: bool,
@@ -138,7 +140,7 @@ struct Reply {
 }
 
 impl Model {
-    fn new(config: &Config) -> Result<Self> {
+    fn new(config: &Config, name: Option<&str>) -> Result<Self> {
         let local = &config.local;
         let endpoint = local
             .endpoint
@@ -151,7 +153,7 @@ impl Model {
                 .timeout(Duration::from_millis(local.timeout_ms))
                 .build()?,
             url: ollama_url(&endpoint, "api/chat")?,
-            name: local.model.clone(),
+            name: name.unwrap_or(&local.model).to_owned(),
         })
     }
 
@@ -371,7 +373,10 @@ impl Local<'_> {
             status,
             success,
             summary,
-            model: self.settings().model.clone(),
+            model: request
+                .model
+                .clone()
+                .unwrap_or_else(|| self.settings().model.clone()),
             steps,
         })
     }
@@ -381,7 +386,8 @@ impl Local<'_> {
         request: &LocalRequest,
         recorder: &mut Recorder<'_>,
     ) -> Result<(bool, String, Vec<StepReport>)> {
-        let model = Model::new(self.config)?;
+        let name = request.model.as_deref().unwrap_or(&self.settings().model);
+        let model = Model::new(self.config, Some(name))?;
         let mut reports = Vec::new();
         let mut transcript = Vec::new();
         let mut counter = 0;
@@ -413,6 +419,16 @@ impl Local<'_> {
             return Ok((success, summary, reports));
         }
 
+        // The model chooses every step from here, so a missing model is a hard stop with the
+        // installed list rather than a vague HTTP error. (With explicit commands above, it
+        // only writes the summary, and a summary failure is reported in it.)
+        let inventory = crate::models::discover(self.config).await;
+        let setting = if request.model.is_some() {
+            "run_local's model"
+        } else {
+            "[local].model in the Santaro config"
+        };
+        crate::models::require_ollama(&inventory, name, setting)?;
         let max_steps = request
             .max_steps
             .unwrap_or(self.settings().max_steps)
@@ -447,6 +463,22 @@ impl Local<'_> {
                     return Ok((decision.success, summary, reports));
                 }
                 action @ ("run" | "start") => {
+                    // A model that reruns the command it just ran is stuck; more steps only
+                    // burn time (qwen3.5:4b once ran one Get-Process 25 times).
+                    if reports.len() >= 2
+                        && reports[reports.len() - 2..]
+                            .iter()
+                            .all(|report: &StepReport| report.command == decision.command)
+                    {
+                        let summary = format!(
+                            "Stopped: the local model {} chose `{}` a third time in a row, so it is looping. Give run_local the exact commands, or pick a stronger model with the model parameter (list_models shows what is installed).",
+                            model.name, decision.command
+                        );
+                        recorder.record(
+                            json!({"type": "message", "text": summary, "success": false}),
+                        )?;
+                        return Ok((false, summary, reports));
+                    }
                     counter += 1;
                     let report = self
                         .step(

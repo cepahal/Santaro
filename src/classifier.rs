@@ -54,19 +54,24 @@ impl Classifier {
         })
     }
 
-    pub async fn classify(&self, task: &str) -> Category {
+    /// The task's category. With the classifier enabled, an Ollama failure is an error: a
+    /// silent keyword fallback hid a missing model for weeks. Keywords are used only when the
+    /// classifier is switched off in the config.
+    pub async fn classify(&self, task: &str) -> Result<Category> {
         if let Some(ollama) = &self.ollama {
-            match ollama.classify(task).await {
-                Ok(category) => return category,
-                Err(error) => tracing::debug!(%error, "Ollama classification unavailable"),
-            }
+            return ollama.classify(task).await.with_context(|| {
+                format!(
+                    "The classifier model {} at {} failed. Fix [classifier] in the Santaro config (list_models shows what is installed), pass task_hint, or set [classifier].enabled = false to use keywords",
+                    ollama.model, ollama.url
+                )
+            });
         }
-        match self.keywords.matches(task).iter().next() {
+        Ok(match self.keywords.matches(task).iter().next() {
             Some(0) => Category::ComplexBugfixOrDebugging,
             Some(1) => Category::ResearchArchitectureOrReview,
             Some(2) => Category::BoilerplateOrFeature,
             _ => Category::General,
-        }
+        })
     }
 }
 

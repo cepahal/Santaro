@@ -17,6 +17,22 @@ use std::{
 
 pub const VERSION: u8 = 1;
 
+/// The command MCP hosts should run for Santaro: the `santaro` launcher, which reloads new router
+/// builds in place. `SANTARO_LAUNCHER` is set by the launcher itself; otherwise a launcher built
+/// next to this router is used, and only without one the router's own path.
+pub fn launcher_exe() -> std::io::Result<PathBuf> {
+    if let Some(path) = env::var_os("SANTARO_LAUNCHER") {
+        return Ok(PathBuf::from(path));
+    }
+    let me = env::current_exe()?;
+    let sibling = me.with_file_name(if cfg!(windows) {
+        "santaro.exe"
+    } else {
+        "santaro"
+    });
+    Ok(if sibling.is_file() { sibling } else { me })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Command {
     pub command: String,
@@ -135,7 +151,7 @@ pub fn santaro(http: Option<Http>, state_dir: &Path) -> Result<Service> {
         name: "santaro".to_owned(),
         pid: Some(std::process::id()),
         mcp: Some(Command {
-            command: env::current_exe()?.to_string_lossy().into_owned(),
+            command: launcher_exe()?.to_string_lossy().into_owned(),
             args: Vec::new(),
             env: env_vars,
         }),
