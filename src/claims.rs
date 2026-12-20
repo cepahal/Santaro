@@ -42,6 +42,9 @@ pub struct Request {
     pub writes: Vec<String>,
     pub reads: Vec<String>,
     pub intents: Vec<String>,
+    /// The worker task this one was delegated from. Its claims never block this task: the
+    /// parent waits on it, so waiting on the parent would deadlock both.
+    pub parent: Option<String>,
 }
 
 pub enum Decision {
@@ -210,7 +213,10 @@ impl Db {
         let connection = self.connection()?;
         let time = now();
         sweep(&connection, time)?;
-        let others = live(&connection, task)?;
+        let mut others = live(&connection, task)?;
+        if let Some(parent) = &request.parent {
+            others.retain(|(holder, ..)| holder != parent);
+        }
         // Only the shared tree can collide physically; isolated runs meet at merge time.
         let blocker = request.writes.iter().find_map(|mine| {
             others
@@ -473,6 +479,25 @@ mod tests {
         ));
         let snapshot = db.claims_json(50).unwrap();
         assert_eq!(snapshot["claims"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_delegated_subtask_works_on_its_parents_files() {
+        let (_dir, db) = db();
+        db.claim("parent", &writes(&["/r/a"]), false, 60).unwrap();
+        let child = Request {
+            parent: Some("parent".into()),
+            ..writes(&["/r/a"])
+        };
+        assert!(matches!(
+            db.claim("child", &child, false, 60).unwrap(),
+            Decision::Shared
+        ));
+        // Anyone else still waits for both.
+        assert!(matches!(
+            db.claim("other", &writes(&["/r/a"]), false, 60).unwrap(),
+            Decision::Wait { .. }
+        ));
     }
 
     #[test]

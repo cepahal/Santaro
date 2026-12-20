@@ -12,6 +12,7 @@ mod local;
 mod locate;
 mod models;
 mod observed;
+mod relay;
 mod router;
 mod runner;
 mod selfupdate;
@@ -808,8 +809,8 @@ fn internal(error: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(message, None)
 }
 
-/// `santaro-router delegate`: route one task from a shell and print its digest. agy uses this,
-/// since it cannot be given Santaro's MCP tools per run.
+/// `santaro-router delegate`: route one task from a shell and print its digest. agy (no per-run
+/// MCP config) and Codex (`codex exec` cancels MCP tool calls) delegate through this.
 async fn delegate(args: &[String]) -> anyhow::Result<()> {
     let mut dir = None;
     let mut prompt_file = None;
@@ -862,6 +863,27 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         !prompt.trim().is_empty() && !prompt.contains('\0'),
         "the prompt file is empty"
     );
+    // Inside a sandboxed worker, the router that started it runs the subtask instead.
+    let subtask = relay::Subtask {
+        prompt,
+        files,
+        reads,
+        intents,
+        read_only,
+        title,
+    };
+    if let Some(result) = relay::forward(&subtask).await {
+        print!("{}", result?);
+        return Ok(());
+    }
+    let relay::Subtask {
+        prompt,
+        files,
+        reads,
+        intents,
+        read_only,
+        title,
+    } = subtask;
     let router = Arc::new(startup(|| Router::new(Config::load()?))?);
     let worker = std::env::var("SANTARO_WORKER_TASK")
         .ok()

@@ -42,7 +42,7 @@ impl Session {
             command.env(key, value);
         }
         let mut child = command
-            .env("LLM_ROUTER_CONFIG", config)
+            .env("SANTARO_CONFIG", config)
             // Keep this machine's Codex rate-limit readings out of the tests.
             .env("CODEX_HOME", config.parent().unwrap_or(config))
             // Keep the test router out of this machine's agentlink registry and Baton.
@@ -143,6 +143,8 @@ enum Fixture {
     QuotaText,
     /// Fails after quoting quota messages from a file it read.
     QuotaTextFail,
+    /// Succeeds, but leaves a grandchild running that holds its output open.
+    Orphan,
 }
 
 /// One final answer in each backend's event format.
@@ -167,7 +169,7 @@ fn quoted_quota() -> Vec<Value> {
 fn events(fixture: Fixture) -> Vec<Value> {
     let success = || answer("successful result\nSANTARO_STATUS: COMPLETE");
     match fixture {
-        Fixture::Success => success(),
+        Fixture::Success | Fixture::Orphan => success(),
         Fixture::Incomplete => answer("SANTARO_STATUS: INCOMPLETE tests could not run"),
         Fixture::Denied => vec![json!({"event": "result", "result": {
             "status": "SUCCESS", "response": "",
@@ -193,6 +195,10 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
     if command.is_empty() {
         for event in events(fixture) {
             command.push_str(&format!("[Console]::WriteLine('{event}'); "));
+        }
+        if matches!(fixture, Fixture::Orphan) {
+            // Process.Start without redirection hands the sleeper this process's stdout/stderr.
+            command.push_str("$s = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -Command Start-Sleep 40'; $s.UseShellExecute = $false; [void][System.Diagnostics.Process]::Start($s); ");
         }
         let code = i32::from(matches!(fixture, Fixture::QuotaTextFail));
         command.push_str(&format!("exit {code}"));
@@ -222,6 +228,9 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
     if command.is_empty() {
         for event in events(fixture) {
             command.push_str(&format!("printf '%s\\n' '{event}'; "));
+        }
+        if matches!(fixture, Fixture::Orphan) {
+            command.push_str("sleep 40 & ");
         }
         let code = i32::from(matches!(fixture, Fixture::QuotaTextFail));
         command.push_str(&format!("exit {code}"));
@@ -662,6 +671,26 @@ fn streams_progress_and_stops_after_timeout() -> Result<()> {
         .collect();
     assert!(progress.len() >= 2, "{progress:?}");
     assert_eq!(progress[0]["params"]["progressToken"], "router-progress");
+    Ok(())
+}
+
+#[test]
+fn finishes_when_the_cli_exits_even_if_a_leftover_process_holds_its_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Orphan, Fixture::Success, Fixture::Success],
+        60,
+    )?;
+    let mut session = Session::start(&config)?;
+    let started = std::time::Instant::now();
+    let result = session.tool("route_task", args(dir.path()))?;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "waited {:?} for a process the CLI left behind",
+        started.elapsed()
+    );
     Ok(())
 }
 
@@ -1161,7 +1190,74 @@ fn an_unconfigured_preferred_backend_is_a_hard_stop() -> Result<()> {
     let result = session.tool("route_task", request)?;
     assert_eq!(result["status"], "unavailable", "{result}");
     let reason = result["reason"].as_str().unwrap();
-    assert!(reason.contains("preferred_model opencode cannot run"), "{reason}");
+    assert!(
+        reason.contains("preferred_model opencode cannot run"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_preferred_local_model_is_retried_after_its_own_failure() -> Result<()> {
+    // The bug: a timed-out opencode run left opencode in failure backoff, and the next
+    // preferred_model "opencode" task silently ran agy instead of the local model.
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    add_opencode(&config, Fixture::Fail)?;
+    let mut session = Session::start(&config)?;
+    let mut request = args(dir.path());
+    request["preferred_model"] = json!("opencode");
+    for run in 0..2 {
+        let result = session.tool("route_task", request.clone())?;
+        let attempts = result["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "run {run}: {result}");
+        assert_eq!(attempts[0]["model"], "opencode", "run {run}: {result}");
+        assert_eq!(result["status"], "failed", "run {run}: {result}");
+    }
+    Ok(())
+}
+
+/// Adds an opencode backend running `fixture` to a test config.
+fn add_opencode(config: &Path, fixture: Fixture) -> Result<()> {
+    let (binary, mut args) = command(fixture);
+    // Santaro puts `--dir <working dir>` first in opencode's arguments unless one is given,
+    // which a shell would read as its own option. Give one after a trailing comment instead.
+    if let Some(script) = args.last_mut() {
+        script.push_str(" #");
+    }
+    args.extend(["--dir".to_owned(), ".".to_owned()]);
+    let binary = toml::Value::String(binary);
+    let args = toml::Value::Array(args.into_iter().map(toml::Value::String).collect());
+    let mut text = std::fs::read_to_string(config)?;
+    text.push_str(&format!(
+        "[backends.opencode]\nbinary = {binary}\nargs = {args}\nstdin_prompt = true\nfive_hour_capacity = 100\nweekly_capacity = 500\n"
+    ));
+    std::fs::write(config, text)?;
+    Ok(())
+}
+
+#[test]
+fn unfinished_work_pinned_to_the_local_model_stays_local() -> Result<()> {
+    // The bug: an incomplete opencode run with preferred_model "opencode" failed over to
+    // codex, spending cloud quota on work the caller pinned to the local model.
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    add_opencode(&config, Fixture::Incomplete)?;
+    let mut session = Session::start(&config)?;
+    let mut request = args(dir.path());
+    request["preferred_model"] = json!("opencode");
+    let result = session.tool("route_task", request)?;
+    assert_eq!(result["status"], "incomplete", "{result}");
+    let attempts = result["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 3, "{result}");
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt["model"] == "opencode"),
+        "{result}"
+    );
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.contains("did not finish in 3 tries"), "{reason}");
     Ok(())
 }
 

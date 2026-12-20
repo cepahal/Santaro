@@ -131,6 +131,7 @@ struct Decision {
 struct Model {
     client: reqwest::Client,
     url: reqwest::Url,
+    load_url: reqwest::Url,
     name: String,
 }
 
@@ -138,6 +139,17 @@ struct Reply {
     content: String,
     tokens: u64,
 }
+
+/// Sampling for each try of one request. Greedy decoding goes first; small models sometimes
+/// loop on it under a JSON schema (qwen3.5:4b repeated itself until Ollama aborted it, or until
+/// Santaro timed out), so later tries add a repeat penalty and then a little temperature.
+const SAMPLING: [(f64, f64); 3] = [(0.0, 1.0), (0.0, 1.15), (0.6, 1.15)];
+/// A cap on one reply: a decision or summary is short, and a looping model stops here.
+const MAX_REPLY_TOKENS: u32 = 2048;
+/// Loading a model from disk can take minutes on a busy machine; the per-request timeout
+/// is for answers, so the load gets its own, longer one.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const CONTEXT: u32 = 16384;
 
 impl Model {
     fn new(config: &Config, name: Option<&str>) -> Result<Self> {
@@ -153,38 +165,109 @@ impl Model {
                 .timeout(Duration::from_millis(local.timeout_ms))
                 .build()?,
             url: ollama_url(&endpoint, "api/chat")?,
+            load_url: ollama_url(&endpoint, "api/generate")?,
             name: name.unwrap_or(&local.model).to_owned(),
         })
     }
 
-    async fn chat(&self, messages: &[Value], schema: Option<Value>) -> Result<Reply> {
-        let mut body = json!({
-            "model": self.name,
-            "stream": false,
-            "think": false,
-            "messages": messages,
-            "options": { "temperature": 0, "num_ctx": 16384 },
-        });
-        if let Some(schema) = schema {
-            body["format"] = schema;
-        }
-        let response: Value = self
-            .client
-            .post(self.url.clone())
-            .json(&body)
+    /// Loads the model before the first step, so a cold load is not mistaken for a hung
+    /// answer. Uses the same context size as `chat`, or Ollama would load it twice.
+    async fn load(&self) -> Result<()> {
+        self.client
+            .post(self.load_url.clone())
+            .timeout(LOAD_TIMEOUT)
+            .json(&json!({ "model": self.name, "options": { "num_ctx": CONTEXT } }))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let content = response["message"]["content"]
-            .as_str()
-            .context("Ollama reply has no message")?
-            .to_string();
-        let tokens = response["prompt_eval_count"].as_u64().unwrap_or(0)
-            + response["eval_count"].as_u64().unwrap_or(0);
-        Ok(Reply { content, tokens })
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| {
+                format!(
+                    "Ollama could not load {} within {}s",
+                    self.name,
+                    LOAD_TIMEOUT.as_secs()
+                )
+            })?;
+        Ok(())
     }
+
+    async fn chat(&self, messages: &[Value], schema: Option<Value>) -> Result<Reply> {
+        let mut tokens = 0;
+        let mut problems = Vec::new();
+        for (temperature, repeat_penalty) in SAMPLING {
+            let mut body = json!({
+                "model": self.name,
+                "stream": false,
+                "think": false,
+                "messages": messages,
+                "options": {
+                    "temperature": temperature,
+                    "repeat_penalty": repeat_penalty,
+                    "num_ctx": CONTEXT,
+                    "num_predict": MAX_REPLY_TOKENS,
+                },
+            });
+            if let Some(schema) = &schema {
+                body["format"] = schema.clone();
+            }
+            let response = self
+                .client
+                .post(self.url.clone())
+                .json(&body)
+                .send()
+                .await?;
+            let status = response.status();
+            let text = response.text().await?;
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            tokens += parsed["prompt_eval_count"].as_u64().unwrap_or(0)
+                + parsed["eval_count"].as_u64().unwrap_or(0);
+            match judge(status.is_success(), &text, &parsed, schema.is_some()) {
+                Judgement::Ok(content) => return Ok(Reply { content, tokens }),
+                Judgement::Retry(problem) => problems.push(problem),
+                Judgement::Fail(problem) => {
+                    anyhow::bail!("Ollama {} returned {status}: {problem}", self.name)
+                }
+            }
+        }
+        anyhow::bail!(
+            "{} gave no usable reply in {} tries: {}",
+            self.name,
+            SAMPLING.len(),
+            problems.join("; ")
+        )
+    }
+}
+
+enum Judgement {
+    Ok(String),
+    /// A sampling problem another try may avoid.
+    Retry(String),
+    /// Anything else (no such model, server error): retrying would not help.
+    Fail(String),
+}
+
+fn judge(success: bool, text: &str, reply: &Value, wants_json: bool) -> Judgement {
+    let excerpt = || text.chars().take(300).collect::<String>();
+    if !success {
+        let error = reply["error"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(excerpt);
+        return if error.contains("repeat limit") {
+            Judgement::Retry(format!("the model kept repeating itself ({error})"))
+        } else {
+            Judgement::Fail(error)
+        };
+    }
+    let Some(content) = reply["message"]["content"].as_str() else {
+        return Judgement::Fail(format!("reply has no message: {}", excerpt()));
+    };
+    if reply["done_reason"] == "length" {
+        return Judgement::Retry(format!("the reply ran past {MAX_REPLY_TOKENS} tokens"));
+    }
+    if wants_json && serde_json::from_str::<Value>(content).is_err() {
+        return Judgement::Retry("the reply was not valid JSON".into());
+    }
+    Judgement::Ok(content.to_owned())
 }
 
 fn decision_schema() -> Value {
@@ -429,6 +512,7 @@ impl Local<'_> {
             "[local].model in the Santaro config"
         };
         crate::models::require_ollama(&inventory, name, setting)?;
+        model.load().await?;
         let max_steps = request
             .max_steps
             .unwrap_or(self.settings().max_steps)
@@ -774,6 +858,53 @@ fn mechanical(reports: &[StepReport]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_looping_or_cut_off_reply_is_retried_and_other_errors_stop() {
+        // The bug: qwen3.5:4b looped on a JSON step at temperature 0. Ollama aborted it (500,
+        // "token repeat limit") or it ran until Santaro's 120 s timeout, and run_local failed
+        // with "operation timed out" instead of trying again.
+        let judge = |success: bool, text: &str, json: bool| match super::judge(
+            success,
+            text,
+            &serde_json::from_str(text).unwrap_or(Value::Null),
+            json,
+        ) {
+            Judgement::Ok(content) => format!("ok:{content}"),
+            Judgement::Retry(problem) => format!("retry:{problem}"),
+            Judgement::Fail(problem) => format!("fail:{problem}"),
+        };
+        let looped = judge(
+            false,
+            r#"{"error":"prediction aborted, token repeat limit reached"}"#,
+            true,
+        );
+        assert!(
+            looped.starts_with("retry:the model kept repeating itself"),
+            "{looped}"
+        );
+        let cut = judge(
+            true,
+            r#"{"message":{"content":"{\"action\":"},"done_reason":"length"}"#,
+            true,
+        );
+        assert!(cut.starts_with("retry:the reply ran past"), "{cut}");
+        let prose = judge(
+            true,
+            r#"{"message":{"content":"run it"},"done_reason":"stop"}"#,
+            true,
+        );
+        assert_eq!(prose, "retry:the reply was not valid JSON");
+        assert_eq!(
+            judge(true, r#"{"message":{"content":"run it"}}"#, false),
+            "ok:run it"
+        );
+        let decision = r#"{"message":{"content":"{\"action\":\"finish\"}"},"done_reason":"stop"}"#;
+        assert_eq!(judge(true, decision, true), r#"ok:{"action":"finish"}"#);
+        let missing = judge(false, r#"{"error":"model 'x' not found"}"#, true);
+        assert_eq!(missing, "fail:model 'x' not found");
+        assert!(judge(false, "<html>bad gateway</html>", true).starts_with("fail:<html>"));
+    }
 
     #[test]
     fn refuses_destructive_and_privileged_commands() {

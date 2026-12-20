@@ -79,17 +79,19 @@ second_weight = 0.01
 #
 # [routing] worker_delegation (default true) lets delegated runs delegate again,
 # up to max_depth layers (default 3): a layer-1 CLI routes to a different CLI,
-# which routes only to the local model (opencode), which routes nowhere. Codex
-# and Claude get Santaro's MCP tools; agy uses `santaro-router delegate`.
+# which routes only to the local model (opencode), which routes nowhere. Claude
+# gets Santaro's MCP tools; Codex and agy use `santaro-router delegate`.
 # claim_lease_seconds (default 90) is how long a file claim outlives a crashed run.
 
-# Optional: a local model through opencode, e.g. Qwen3.6 35B-A3B served by
-# Magnitude and set up as an opencode provider. Picked only when asked
+# Optional: a local model through opencode, e.g. qwen3.5:4b served by Ollama
+# and set up as an "ollama" opencode provider with reasoningEffort "none" (thinking
+# makes small models far slower) and a 32k-context Ollama variant (the default
+# 4k context truncates opencode's system prompt). Picked only when asked
 # (preferred_model = "opencode") or when every cloud CLI is unavailable.
 # On Windows use opencode's native exe, not the npm .cmd shim.
 # [backends.opencode]
 # binary = '/Users/yourname/.npm-global/lib/node_modules/opencode-ai/bin/opencode'
-# args = ["run", "--format", "json", "--auto", "-m", "magnitude/<model id>", "{prompt}"]
+# args = ["run", "--format", "json", "--auto", "-m", "ollama/<model id>", "{prompt}"]
 # run_commands = true
 # five_hour_capacity = 100000
 # weekly_capacity = 1000000

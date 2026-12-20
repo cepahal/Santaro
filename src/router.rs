@@ -112,6 +112,9 @@ pub struct Router {
     /// Each backend's executable, resolved at startup. `Err` is why that backend cannot run at
     /// all, so routing skips it instead of failing a task on it.
     binaries: HashMap<Backend, std::result::Result<PathBuf, String>>,
+    /// The worker task whose CLI started this router (`santaro-router delegate` or a worker's
+    /// MCP server). Its subtasks run on its behalf: they neither wait for it nor for its claims.
+    worker_task: Option<String>,
 }
 
 pub enum Start {
@@ -181,6 +184,9 @@ impl Router {
         }
         Ok(Self {
             binaries,
+            worker_task: std::env::var("SANTARO_WORKER_TASK")
+                .ok()
+                .filter(|id| id.parse::<uuid::Uuid>().is_ok()),
             db,
             config,
             classifier,
@@ -337,9 +343,10 @@ impl Router {
         if !self.db.enabled()? {
             return Ok(Start::Disabled);
         }
-        let category = match request.task_hint {
-            Some(hint) => hint,
-            None => self.classifier.classify(&request.prompt).await?,
+        let category = match (request.task_hint, local_only(request.preferred_model)) {
+            (Some(hint), _) => hint,
+            (None, true) => Category::General,
+            (None, false) => self.classifier.classify(&request.prompt).await?,
         };
         let _guard = self.db.lock_admission()?;
         let time = now();
@@ -362,7 +369,7 @@ impl Router {
         let admission = if self.waiting_on_dependency(&request)?.is_none() {
             Some(self.db.claim(
                 &id,
-                &Self::claim_request(&request),
+                &self.claim_request(&request),
                 self.can_isolate(&request),
                 self.config.routing.claim_lease_seconds,
             )?)
@@ -478,7 +485,9 @@ impl Router {
         };
         // The backend the caller forced. Its quota gates do not apply to it: the user approved
         // this one call on this one backend, which is the whole point of force_override.
-        let forced = preferred.filter(|_| force);
+        // A preferred local model counts as forced: it has no quota to protect, and a failure
+        // backoff from its last run must not hand this task to a cloud CLI instead.
+        let forced = preferred.filter(|model| force || model.is_local());
         candidates.retain(|usage| {
             // Forcing cannot conjure an executable, so an unlaunchable backend is never a
             // candidate. A quota gate is a policy and force_override waives it.
@@ -649,7 +658,7 @@ impl Router {
     }
 
     /// The claims a request asks for, as absolute paths.
-    fn claim_request(request: &RouteRequest) -> claims::Request {
+    fn claim_request(&self, request: &RouteRequest) -> claims::Request {
         let dir = &request.working_dir;
         let resolve = |paths: &[String]| -> Vec<String> {
             paths
@@ -670,6 +679,7 @@ impl Router {
             writes,
             reads: resolve(&request.reads),
             intents: resolve(&request.intents),
+            parent: self.worker_task.clone(),
         }
     }
 
@@ -728,6 +738,10 @@ impl Router {
             return Ok(None);
         };
         for dependency in &baton.depends_on {
+            // The parent worker is waiting on this task; it links the two, it is no prerequisite.
+            if self.worker_task.as_deref() == Some(dependency.as_str()) {
+                continue;
+            }
             if self
                 .db
                 .status(dependency)?
@@ -752,7 +766,7 @@ impl Router {
         mut first: Option<claims::Decision>,
         cancel: &CancellationToken,
     ) -> Result<Option<Place>> {
-        let wanted = Self::claim_request(request);
+        let wanted = self.claim_request(request);
         let lease = self.config.routing.claim_lease_seconds;
         let can_isolate = self.can_isolate(request);
         let mut queued = false;
@@ -1150,6 +1164,33 @@ impl Router {
                 outcome.status()
             };
 
+            // A task the caller pinned to the local model stays there: more local tries, each
+            // told what the last left unfinished, then a stop. Handing it to a cloud CLI would
+            // spend quota the caller chose not to spend.
+            if let Some(local) = request.preferred_model.filter(|model| model.is_local()) {
+                let tries = snapshot
+                    .attempts
+                    .iter()
+                    .filter(|attempt| attempt.model == local.name())
+                    .count();
+                if tries >= LOCAL_TRIES {
+                    let why = snapshot
+                        .attempts
+                        .iter()
+                        .map(|attempt| attempt.reason.as_deref().unwrap_or("no reason recorded"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let reason = format!(
+                        "The local model did not finish in {tries} tries ({why}). Santaro kept the task on {} because preferred_model asked for it; check the working directory for partial changes, then split the task smaller or route it without preferred_model.",
+                        local.name()
+                    );
+                    return Finish::done(Outcome::Incomplete.status(), Some(&reason), None);
+                }
+                let _guard = self.db.lock_admission()?;
+                model = local;
+                attempt = self.reserve(&id, category, model, &prompt, now(), &request)?;
+                continue;
+            }
             let _guard = self.db.lock_admission()?;
             let time = now();
             match self.select(category, None, false, &tried, time)? {
@@ -1264,5 +1305,27 @@ mod depth_tests {
         );
         // With two layers, the orchestrator's workers hand off to the local model only.
         assert_eq!(excluded(1, 2, Some(Backend::Codex)).len(), 3);
+    }
+}
+
+/// A run pinned to the local model never fails over, so its category steers nothing. Skipping
+/// the classifier there also keeps Ollama from loading a second model beside the local one,
+/// which on a 16 GB machine evicts it or times the classifier out.
+/// How many attempts a task pinned to the local model gets before Santaro stops it.
+const LOCAL_TRIES: usize = 3;
+
+fn local_only(preferred: Option<Backend>) -> bool {
+    preferred == Some(Backend::Opencode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_runs_skip_the_classifier() {
+        assert!(local_only(Some(Backend::Opencode)));
+        assert!(!local_only(Some(Backend::Codex)));
+        assert!(!local_only(None));
     }
 }

@@ -9,7 +9,7 @@ pub enum Backend {
     Codex,
     Agy,
     Claude,
-    /// opencode running a local model (Qwen3.6 35B-A3B served by Magnitude).
+    /// opencode running a local model (e.g. qwen3.5:4b through Ollama).
     Opencode,
 }
 
@@ -175,7 +175,7 @@ pub struct Backends {
     pub codex: BackendConfig,
     pub agy: BackendConfig,
     pub claude: BackendConfig,
-    /// Optional: opencode with a local model, e.g. Qwen3.6 35B-A3B through Magnitude.
+    /// Optional: opencode with a local model, e.g. qwen3.5:4b through Ollama.
     #[serde(default)]
     pub opencode: Option<BackendConfig>,
 }
@@ -227,6 +227,28 @@ fn second_weight() -> f64 {
     0.01
 }
 
+/// `SANTARO_CONFIG` always wins. The pre-rename settings (`LLM_ROUTER_CONFIG`, then
+/// ~/.config/llm-router-mcp) apply only while no ~/.config/santaro config exists: a host
+/// entry left over from the old name once kept a whole machine on a stale config.
+fn choose_path(
+    santaro_env: Option<PathBuf>,
+    legacy_env: Option<PathBuf>,
+    config: PathBuf,
+    legacy: PathBuf,
+) -> PathBuf {
+    if let Some(path) = santaro_env {
+        return path;
+    }
+    if config.exists() {
+        return config;
+    }
+    match legacy_env {
+        Some(path) => path,
+        None if legacy.is_file() => legacy,
+        None => config,
+    }
+}
+
 impl BackendConfig {
     pub fn estimate(&self, bytes: u64, seconds: f64) -> f64 {
         self.turn_weight + self.byte_weight * bytes as f64 + self.second_weight * seconds
@@ -236,21 +258,20 @@ impl BackendConfig {
 impl Config {
     /// The config file this process reads: `SANTARO_CONFIG`, else ~/.config/santaro.
     pub fn path() -> Result<PathBuf> {
-        Ok(
-            match env::var_os("SANTARO_CONFIG").or_else(|| env::var_os("LLM_ROUTER_CONFIG")) {
-                Some(path) => PathBuf::from(path),
-                None => {
-                    let home = home()?;
-                    let config = home.join(".config/santaro/config.toml");
-                    let legacy = home.join(".config/llm-router-mcp/config.toml");
-                    if !config.exists() && legacy.is_file() {
-                        legacy
-                    } else {
-                        config
-                    }
-                }
-            },
-        )
+        let home = home()?;
+        Ok(choose_path(
+            env::var_os("SANTARO_CONFIG").map(PathBuf::from),
+            env::var_os("LLM_ROUTER_CONFIG").map(PathBuf::from),
+            home.join(".config/santaro/config.toml"),
+            home.join(".config/llm-router-mcp/config.toml"),
+        ))
+    }
+
+    /// A legacy setting (`LLM_ROUTER_CONFIG`, ~/.config/llm-router-mcp) that `path` passed
+    /// over because a Santaro config exists, so the log can name the file being ignored.
+    pub fn ignored_legacy_path() -> Option<PathBuf> {
+        let legacy = env::var_os("LLM_ROUTER_CONFIG").map(PathBuf::from)?;
+        (env::var_os("SANTARO_CONFIG").is_none() && Self::path().ok()? != legacy).then_some(legacy)
     }
 
     /// The config path for an error message, naming SANTARO_CONFIG when that chose it.
@@ -268,6 +289,13 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         let path = Self::path()?;
+        if let Some(legacy) = Self::ignored_legacy_path() {
+            tracing::warn!(
+                ignored = %legacy.display(),
+                using = %path.display(),
+                "LLM_ROUTER_CONFIG names a pre-Santaro config; using the Santaro config instead. Remove LLM_ROUTER_CONFIG from the MCP host's server entry."
+            );
+        }
         let content = fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let config: Self = toml::from_str(&content).context("parsing router config")?;
@@ -457,4 +485,42 @@ pub fn prompt_prefix(arg: &str) -> Option<&str> {
                 !flag.is_empty() && flag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             }))
     .then_some(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_santaro_config_beats_the_pre_rename_settings() {
+        // The bug: a host entry still setting LLM_ROUTER_CONFIG kept Santaro on an old
+        // config that sent opencode to a 35B model, though ~/.config/santaro existed.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("santaro.toml");
+        let legacy = dir.path().join("legacy.toml");
+        let legacy_env = Some(PathBuf::from("old/llm-router-mcp/config.toml"));
+        let choose = |santaro: Option<&str>, legacy_env: Option<PathBuf>| {
+            choose_path(
+                santaro.map(PathBuf::from),
+                legacy_env,
+                config.clone(),
+                legacy.clone(),
+            )
+        };
+        // No Santaro config yet: the old settings still work.
+        assert_eq!(
+            choose(None, legacy_env.clone()),
+            legacy_env.clone().unwrap()
+        );
+        std::fs::write(&legacy, "").unwrap();
+        assert_eq!(choose(None, None), legacy);
+        std::fs::write(&config, "").unwrap();
+        assert_eq!(choose(None, legacy_env.clone()), config);
+        assert_eq!(choose(None, None), config);
+        assert_eq!(
+            choose(Some("explicit.toml"), legacy_env),
+            PathBuf::from("explicit.toml")
+        );
+    }
 }

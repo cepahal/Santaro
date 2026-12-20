@@ -29,7 +29,7 @@ impl Host {
             .port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_santaro"))
             .env("SANTARO_WORKER", worker)
-            .env("LLM_ROUTER_CONFIG", config)
+            .env("SANTARO_CONFIG", config)
             .env("CODEX_HOME", dir)
             .env("AGENTLINK_HOME", dir)
             .env("BATON_AUTOSTART", "0")
@@ -209,7 +209,7 @@ fn a_host_launching_the_router_directly_gets_the_launcher_and_an_unlocked_build(
         .local_addr()?
         .port();
     let mut child = Command::new(&router)
-        .env("LLM_ROUTER_CONFIG", &config)
+        .env("SANTARO_CONFIG", &config)
         .env("CODEX_HOME", dir.path())
         .env("AGENTLINK_HOME", dir.path())
         .env("BATON_AUTOSTART", "0")

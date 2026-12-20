@@ -146,6 +146,19 @@ fn model_args(model: Backend, name: &str, args: &mut Vec<String>) {
     }
 }
 
+/// Inline opencode config that keeps every request of a run on the model Santaro chose.
+/// `-m` sets only the main model: opencode's side requests (session titles, summaries) use
+/// `small_model`, which otherwise falls back to the first provider in opencode.json, e.g. a
+/// 35B model on another server that then loads into memory or refuses the connection.
+fn opencode_pin(args: &[String]) -> Option<String> {
+    let model = args
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0] == "-m" || pair[0] == "--model")
+        .map(|pair| pair[1].as_str())?;
+    Some(serde_json::json!({ "model": model, "small_model": model }).to_string())
+}
+
 /// Who a delegated worker is, so its own Santaro calls link back to it in Baton.
 pub struct WorkerLink {
     pub task_id: String,
@@ -164,7 +177,7 @@ impl WorkerLink {
     /// Who this worker's own subtasks may go to.
     fn targets(&self, model: Backend) -> String {
         if self.depth + 1 >= self.max_depth {
-            "the local model only (preferred_model=\"opencode\", Qwen3.6 35B-A3B; it cannot delegate further)".into()
+            "the local model only (preferred_model=\"opencode\"; it cannot delegate further)".into()
         } else {
             let others = [Backend::Codex, Backend::Agy, Backend::Claude]
                 .into_iter()
@@ -189,20 +202,20 @@ fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> Stri
         worker.max_depth,
         worker.targets(model)
     );
+    if model == Backend::Codex {
+        // `codex exec` cancels MCP tool calls it cannot get approved, and its sandbox stops
+        // anything its shell starts from launching programs. So Codex calls `delegate`, which
+        // hands the subtask to this router's relay to run outside the sandbox, on the local model.
+        let exe = router_exe().display().to_string();
+        let dir = working_dir.display();
+        return format!(
+            "\n\nYou are delegation layer {} of {}. Hand self-contained subtasks (tests, boilerplate, a separate file) to the local model from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON. The local model is small: give it one concrete, well-specified piece of work with exact file names. {SHARED_RULES}",
+            worker.depth, worker.max_depth
+        );
+    }
     if model == Backend::Agy {
         // `delegate` is a router subcommand, so agy calls the router build itself.
-        let exe = std::env::var_os("SANTARO_LAUNCHER")
-            .map(|launcher| {
-                std::path::PathBuf::from(launcher).with_file_name(if cfg!(windows) {
-                    "santaro-router.exe"
-                } else {
-                    "santaro-router"
-                })
-            })
-            .filter(|path| path.is_file())
-            .or_else(|| std::env::current_exe().ok())
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "santaro-router".into());
+        let exe = router_exe().display().to_string();
         let dir = working_dir.display();
         return format!(
             "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model opencode|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
@@ -211,6 +224,21 @@ fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> Stri
     format!(
         "\n\nYou have Santaro MCP tools. {layer} Use route_task (async_mode=true, then wait_for_tasks), and send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes. {SHARED_RULES}"
     )
+}
+
+/// The router build a worker's shell runs for `delegate`.
+fn router_exe() -> std::path::PathBuf {
+    std::env::var_os("SANTARO_LAUNCHER")
+        .map(|launcher| {
+            std::path::PathBuf::from(launcher).with_file_name(if cfg!(windows) {
+                "santaro-router.exe"
+            } else {
+                "santaro-router"
+            })
+        })
+        .filter(|path| path.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| "santaro-router".into())
 }
 
 /// Told to a run that works in an isolated worktree.
@@ -293,12 +321,26 @@ impl Run<'_> {
                 ["--dir".to_string(), self.working_dir.display().to_string()],
             );
         }
-        // agy has no per-run MCP config: it delegates through `santaro-router delegate`,
-        // which reads who it is from the environment it inherits.
-        let agy_env = delegating
-            .filter(|_| self.model == Backend::Agy)
+        // agy and Codex delegate through `santaro-router delegate`, which reads who it is from
+        // the environment it inherits. Codex's goes to a relay that runs it outside the sandbox.
+        let relay = match delegating.filter(|_| self.model == Backend::Codex) {
+            Some(worker) => Some(
+                crate::relay::Relay::start(
+                    router_exe(),
+                    self.working_dir.to_path_buf(),
+                    worker_env(self.model, worker),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let mut agy_env = delegating
+            .filter(|_| matches!(self.model, Backend::Agy | Backend::Codex))
             .map(|worker| worker_env(self.model, worker))
             .unwrap_or_default();
+        if let Some(relay) = &relay {
+            agy_env.extend(relay.env());
+        }
         let mut command = CommandWrap::with_new(self.binary, |command| {
             command
                 .args(&args)
@@ -309,6 +351,12 @@ impl Run<'_> {
                 command.env(key, value);
             }
             command.env("PATH", self.child_path);
+            if let Some(pin) = (self.model == Backend::Opencode)
+                .then(|| opencode_pin(&args))
+                .flatten()
+            {
+                command.env("OPENCODE_CONFIG_CONTENT", pin);
+            }
             if let (Some(account), Some(var)) =
                 (self.account, crate::accounts::home_var(self.model))
             {
@@ -378,6 +426,9 @@ impl Run<'_> {
         let mut terminal: Option<(Outcome, String)> = None;
         let mut rate_grace = None;
         let mut killed = false;
+        // Set when the CLI exits: how long its pipes may still drain. A grandchild it left
+        // running (Codex's Windows sandbox does) can hold them open until the run times out.
+        let mut drain: Option<Instant> = None;
         let mut deadline = started + Duration::from_secs(routing.timeout_seconds);
         let interval = Duration::from_secs(routing.checkpoint_seconds);
         let mut ticker = time::interval_at(started + interval, interval);
@@ -435,9 +486,13 @@ impl Run<'_> {
                         }
                     }
                 }
-                result = child.wait(), if exit.is_none() && !killed => {
+                // The leader alone: the job's own wait also waits for every process the CLI left.
+                result = child.inner_mut().inner_mut().wait(), if exit.is_none() && !killed => {
                     match result {
-                        Ok(status) => exit = Some(status),
+                        Ok(status) => {
+                            exit = Some(status);
+                            drain = Some(Instant::now() + PIPE_DRAIN);
+                        }
                         Err(error) => {
                             terminal.get_or_insert_with(|| (Outcome::Failed, format!("Waiting for CLI: {error}")));
                             deadline = Instant::now();
@@ -459,6 +514,17 @@ impl Run<'_> {
                     killed = true;
                     rate_grace = None;
                     deadline = Instant::now() + Duration::from_secs(1);
+                }
+                () = time::sleep_until(drain.unwrap_or(deadline)), if drain.is_some() => {
+                    drain = None;
+                    if stdout_open || stderr_open {
+                        tracing::warn!("CLI exited but a leftover process still holds its output; stopping it");
+                        if let Err(error) = child.start_kill() {
+                            tracing::debug!(%error, "Leftover CLI processes were already gone");
+                        }
+                        stdout_open = false;
+                        stderr_open = false;
+                    }
                 }
                 _ = ticker.tick() => flush = true,
             }
@@ -593,9 +659,11 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
     if let Some(id) = &worker.orchestrator_id {
         env.push(("SANTARO_ORCHESTRATOR_ID".into(), id.clone()));
     }
+    // The worker's router reads the config this one chose, not whatever the variables say.
+    if let Ok(path) = crate::config::Config::path() {
+        env.push(("SANTARO_CONFIG".into(), path.display().to_string()));
+    }
     for key in [
-        "SANTARO_CONFIG",
-        "LLM_ROUTER_CONFIG",
         "USERPROFILE",
         "HOME",
         "LOCALAPPDATA",
@@ -610,7 +678,7 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
     env
 }
 
-/// Adds this router as an MCP server to a Codex or Claude command line.
+/// Adds this router as an MCP server to a Claude command line; Codex and agy get none.
 fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
     let Ok(exe) = crate::discovery::launcher_exe() else {
         return;
@@ -628,30 +696,12 @@ fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
             args.push("--mcp-config".into());
             args.push(config.to_string());
         }
-        Backend::Codex => {
-            // TOML literal strings: Windows paths keep their backslashes.
-            let literal = |text: &str| {
-                if text.contains('\'') || text.contains('\n') {
-                    serde_json::to_string(text).unwrap_or_default()
-                } else {
-                    format!("'{text}'")
-                }
-            };
-            let mut extra = vec![
-                "-c".to_string(),
-                format!("mcp_servers.santaro.command={}", literal(&exe)),
-            ];
-            for (key, value) in env {
-                extra.push("-c".into());
-                extra.push(format!("mcp_servers.santaro.env.{key}={}", literal(&value)));
-            }
-            // Options go after the exec subcommand when there is one.
-            let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
-            args.splice(at..at, extra);
-        }
-        Backend::Agy | Backend::Opencode => {}
+        Backend::Agy | Backend::Codex | Backend::Opencode => {}
     }
 }
+
+/// How long a CLI's output pipes may stay open after the CLI itself exited.
+const PIPE_DRAIN: Duration = Duration::from_secs(2);
 
 const MAX_EVENT_LINE: usize = 2 * 1024 * 1024;
 const MAX_REASON: usize = 4096;
@@ -812,6 +862,15 @@ impl StdoutInspector {
                     self.has_denied_actions = true;
                 }
             }
+            // Each step is a new message. A last step with no text (qwen3.5:4b read a file and
+            // stopped) must leave an empty answer, not the "I'll help you" of an earlier step.
+            Backend::Opencode if record["type"].as_str() == Some("step_start") => {
+                let message = record["part"]["messageID"].as_str().map(str::to_string);
+                if message != self.opencode_message {
+                    self.opencode_message = message;
+                    self.final_answer = Some(String::new());
+                }
+            }
             Backend::Opencode if record["type"].as_str() == Some("text") => {
                 let part = &record["part"];
                 let message = part["messageID"].as_str().map(str::to_string);
@@ -938,6 +997,47 @@ mod tests {
         assert!(super::validate_model_name("a.b_c:d/e-1").is_ok());
         assert!(super::validate_model_name("bad name").is_err());
         assert!(super::validate_model_name(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn an_opencode_run_whose_last_step_says_nothing_is_incomplete() {
+        let mut inspector = StdoutInspector::default();
+        let stream = concat!(
+            r#"{"type":"step_start","part":{"messageID":"m1"}}"#,
+            "\n",
+            r#"{"type":"text","part":{"messageID":"m1","text":"I'll help you implement it."}}"#,
+            "\n",
+            r#"{"type":"tool_use","part":{"messageID":"m1","tool":"read"}}"#,
+            "\n",
+            r#"{"type":"step_start","part":{"messageID":"m2"}}"#,
+            "\n",
+            r#"{"type":"step_finish","part":{"messageID":"m2","reason":"stop"}}"#,
+            "\n",
+        );
+        assert!(!inspector.push(Backend::Opencode, stream.as_bytes()));
+        assert_eq!(inspector.final_answer.as_deref(), Some(""));
+        assert_eq!(
+            classify_completion(inspector.final_answer.as_deref(), false).as_deref(),
+            Some("Backend produced an empty final answer")
+        );
+    }
+
+    #[test]
+    fn opencode_runs_pin_their_main_and_small_model() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let pinned: serde_json::Value = serde_json::from_str(
+            &super::opencode_pin(&args(&[
+                "run", "-m", "ollama/a", "--model", "ollama/b", "p",
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        // The last flag wins, as a model_name override is appended after the config's own.
+        assert_eq!(
+            pinned,
+            serde_json::json!({"model": "ollama/b", "small_model": "ollama/b"})
+        );
+        assert_eq!(super::opencode_pin(&args(&["run", "p"])), None);
     }
 
     #[test]
