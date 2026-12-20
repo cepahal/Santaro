@@ -708,7 +708,7 @@ impl Router {
     }
 
     /// Why an OpenCode task must wait for a slot, if it must.
-    fn opencode_slot_busy(&self, request: &RouteRequest) -> Result<Option<String>> {
+    fn opencode_slot_busy(&self, id: &str, request: &RouteRequest) -> Result<Option<String>> {
         if request.preferred_model != Some(Backend::Opencode) {
             return Ok(None);
         }
@@ -717,7 +717,7 @@ impl Router {
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(2);
-        let running = self.db.running_attempts(Backend::Opencode.name())?;
+        let running = self.db.running_attempts(Backend::Opencode.name(), id)?;
         Ok((running >= max)
             .then(|| format!("waiting for an OpenCode slot ({running}/{max} running)")))
     }
@@ -763,7 +763,7 @@ impl Router {
             }
             // OpenCode runs the large local model: at most a few at once across every
             // Santaro process (SANTARO_MAX_OPENCODE, default 2), so the machine stays usable.
-            if let Some(reason) = self.opencode_slot_busy(request)? {
+            if let Some(reason) = self.opencode_slot_busy(id, request)? {
                 if !queued {
                     self.db.set_task_status(id, "queued")?;
                     queued = true;

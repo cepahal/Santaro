@@ -523,12 +523,16 @@ impl Db {
     // Hold this across reading quotas and reserving the selected backend.
     /// Attempts of `model` running in any Santaro process: they share this database.
     /// Attempts whose task already finished (a crashed run) do not count.
-    pub fn running_attempts(&self, model: &str) -> Result<i64> {
+    /// Attempts on `model` that hold a slot: their task is past admission (`running`, not
+    /// `queued`) and is not `except`. A queued task's reserved attempt is already marked
+    /// `running`, so counting queued tasks made two waiting OpenCode tasks block each other
+    /// forever.
+    pub fn running_attempts(&self, model: &str, except: &str) -> Result<i64> {
         let connection = self.connection()?;
         Ok(connection.query_row(
             "SELECT count(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-             WHERE a.model = ?1 AND a.status = 'running' AND t.status IN ('running', 'queued')",
-            [model],
+             WHERE a.model = ?1 AND a.status = 'running' AND t.status = 'running' AND t.id != ?2",
+            [model, except],
             |row| row.get(0),
         )?)
     }
@@ -1075,6 +1079,28 @@ mod tests {
         config.five_hour_capacity = 80.0;
         config.weekly_capacity = 300.0;
         config
+    }
+
+    #[test]
+    fn queued_opencode_tasks_do_not_hold_slots() -> Result<()> {
+        // The bug: two queued OpenCode tasks each counted the other's reserved attempt as
+        // running, so with two slots both waited forever.
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path(), true, None)?;
+        for (id, status) in [("a", "queued"), ("b", "queued"), ("c", "running")] {
+            let connection = db.connection()?;
+            connection.execute(
+                "INSERT INTO tasks (id, category, status, created) VALUES (?1, 'general', ?2, 0)",
+                [id, status],
+            )?;
+            connection.execute(
+                "INSERT INTO attempts (task_id, model, status, estimate) VALUES (?1, 'opencode', 'running', 0)",
+                [id],
+            )?;
+        }
+        assert_eq!(db.running_attempts("opencode", "a")?, 1, "only c holds a slot");
+        assert_eq!(db.running_attempts("opencode", "c")?, 0, "a task never counts itself");
+        Ok(())
     }
 
     #[test]
