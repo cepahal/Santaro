@@ -22,6 +22,8 @@ pub struct AttemptDigest {
     pub last_activity: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub output_bytes: u64,
 }
 
@@ -87,6 +89,7 @@ pub fn attempt(attempt: &AttemptStatus) -> AttemptDigest {
         reason: attempt.reason.as_deref().map(|r| clip(r, 600)),
         answer: answer.map(|a| tail_keep_start(&a, ANSWER_LIMIT)),
         last_activity: reading.activity,
+        warning: reading.warning,
         errors,
         output_bytes: attempt.stdout_bytes + attempt.stderr_bytes,
     }
@@ -96,6 +99,7 @@ pub fn attempt(attempt: &AttemptStatus) -> AttemptDigest {
 struct Reading {
     answer: Option<String>,
     activity: Option<String>,
+    warning: Option<String>,
     errors: Vec<String>,
 }
 
@@ -177,6 +181,16 @@ fn read(stdout: &str) -> Reading {
                         }
                     }
                     _ => {}
+                }
+            }
+            Some("warning") => {
+                reading.warning = record["text"].as_str().map(|s| clip(s, 400));
+            }
+            Some("tool") => {
+                if let (Some(action), Some(path)) =
+                    (record["action"].as_str(), record["path"].as_str())
+                {
+                    reading.activity = Some(clip(&format!("{action} {path}"), ACTIVITY_LIMIT));
                 }
             }
             Some("error") | Some("turn.failed") => {

@@ -32,6 +32,9 @@ pub struct RouteRequest {
     pub task_hint: Option<Category>,
     /// Try this backend before automatic choices.
     pub preferred_model: Option<Backend>,
+    /// Only run the selected backend, including on quota or incomplete work.
+    #[serde(default)]
+    pub no_failover: bool,
     /// Specific model for the chosen backend (e.g. "gpt-6.2-sol" for codex, "opus" for claude). Passed to the CLI's model flag; ignored by backends that have none.
     #[serde(default)]
     pub model_name: Option<String>,
@@ -61,6 +64,9 @@ pub struct RouteRequest {
     /// The task only reads (research, review, questions) and never conflicts with other tasks.
     #[serde(default)]
     pub read_only: bool,
+    /// Trusted shell command to run after edits. Completion requires an exit code of zero.
+    #[serde(default)]
+    pub verify: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
@@ -104,7 +110,7 @@ pub struct Router {
     claims_changed: Notify,
     /// This router's delegation layer: 0 for the orchestrator's, n for a layer-n worker's.
     pub depth: u8,
-    /// Backends this router never picks: a worker routes to other CLIs, the last layer to opencode.
+    /// Backends this router never picks: a worker routes to other CLIs, the last layer to local models.
     excluded: Vec<Backend>,
     /// Per orchestrator, routed tasks that finished since its last run_local.
     unverified: Mutex<HashMap<String, Vec<String>>>,
@@ -339,6 +345,38 @@ impl Router {
     }
 
     pub async fn start(&self, mut request: RouteRequest) -> Result<Start> {
+        if request.no_failover && request.preferred_model.is_none() {
+            return Ok(Start::Unavailable(
+                "no_failover requires preferred_model".into(),
+            ));
+        }
+        if request.preferred_model == Some(Backend::Opencode)
+            && self.config.backends.opencode.is_none()
+            && self.config.local.enabled
+        {
+            request.preferred_model = Some(Backend::Ollama);
+        }
+        if request
+            .model_name
+            .as_deref()
+            .is_some_and(crate::config::custom_model)
+        {
+            return Ok(Start::Unavailable(
+                "Custom Santaro models are disabled".into(),
+            ));
+        }
+        if request.preferred_model == Some(Backend::Ollama) && !self.config.local.enabled {
+            return Ok(Start::Unavailable(
+                "Ollama editing is disabled in [local]".into(),
+            ));
+        }
+        if let Some(command) = &request.verify
+            && let Some(reason) = crate::local::refusal(command)
+        {
+            return Ok(Start::Unavailable(format!(
+                "Verification refused: {reason}"
+            )));
+        }
         request.baton.get_or_insert_with(Default::default).depth = Some(self.depth + 1);
         if !self.db.enabled()? {
             return Ok(Start::Disabled);
@@ -362,6 +400,11 @@ impl Router {
             Selection::Unavailable(reason) => return Ok(Start::Unavailable(reason)),
             Selection::Confirmation(gate) => return Ok(Start::Confirmation(gate)),
         };
+        if request.no_failover && Some(model) != request.preferred_model {
+            return Ok(Start::Unavailable(
+                "Requested backend is in cooldown, out of quota or excluded at this depth".into(),
+            ));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let attempt = self.reserve(&id, category, model, &request.prompt, time, &request)?;
         // Claim under the same admission lock, in arrival order. A task that depends on
@@ -397,7 +440,7 @@ impl Router {
     }
 
     fn launchable(&self, model: Backend) -> bool {
-        self.binary(model).is_ok()
+        model == Backend::Ollama && self.config.local.enabled || self.binary(model).is_ok()
     }
 
     /// Why nothing can take the task, naming each backend and its own reason. Without this a
@@ -443,7 +486,9 @@ impl Router {
         // A backend the caller asked for that cannot run at all is a hard stop: silently
         // handing the task to another CLI hid an unconfigured opencode behind codex and agy.
         if let Some(model) = preferred.filter(|model| !tried.contains(model)) {
-            if let Err(reason) = self.binary(model) {
+            if model != Backend::Ollama
+                && let Err(reason) = self.binary(model)
+            {
                 return Ok(Selection::Unavailable(format!(
                     "preferred_model {} cannot run: {reason}. Configure [backends.{}] in {} or route without preferred_model.",
                     model.name(),
@@ -491,7 +536,8 @@ impl Router {
         candidates.retain(|usage| {
             // Forcing cannot conjure an executable, so an unlaunchable backend is never a
             // candidate. A quota gate is a policy and force_override waives it.
-            self.launchable(usage.model)
+            (!local_only(preferred) || Some(usage.model) == preferred)
+                && self.launchable(usage.model)
                 && (usage.available() || Some(usage.model) == forced)
                 && !tried.contains(&usage.model)
                 && !self.excluded.contains(&usage.model)
@@ -717,9 +763,9 @@ impl Router {
         });
     }
 
-    /// Why an OpenCode task must wait for a slot, if it must.
-    fn opencode_slot_busy(&self, id: &str, request: &RouteRequest) -> Result<Option<String>> {
-        if request.preferred_model != Some(Backend::Opencode) {
+    /// Share the local inference limit across native Ollama and legacy OpenCode tasks.
+    fn local_slot_busy(&self, id: &str, request: &RouteRequest) -> Result<Option<String>> {
+        if !local_only(request.preferred_model) {
             return Ok(None);
         }
         let max = std::env::var("SANTARO_MAX_OPENCODE")
@@ -727,9 +773,10 @@ impl Router {
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(2);
-        let running = self.db.running_attempts(Backend::Opencode.name(), id)?;
+        let running = self.db.running_attempts(Backend::Opencode.name(), id)?
+            + self.db.running_attempts(Backend::Ollama.name(), id)?;
         Ok((running >= max)
-            .then(|| format!("waiting for an OpenCode slot ({running}/{max} running)")))
+            .then(|| format!("waiting for a local model slot ({running}/{max} running)")))
     }
 
     /// Whether a task this one depends on is still unfinished.
@@ -775,9 +822,9 @@ impl Router {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            // OpenCode runs the large local model: at most a few at once across every
+            // Limit concurrent local model requests across every
             // Santaro process (SANTARO_MAX_OPENCODE, default 2), so the machine stays usable.
-            if let Some(reason) = self.opencode_slot_busy(id, request)? {
+            if let Some(reason) = self.local_slot_busy(id, request)? {
                 if !queued {
                     self.db.set_task_status(id, "queued")?;
                     queued = true;
@@ -1026,33 +1073,38 @@ impl Router {
             if let Some(account) = account {
                 tracing::info!(task_id = %id, model = model.name(), account = %account.name, "Running on account");
             }
-            let binary = self
-                .binary(model)
-                .map_err(|reason| anyhow!("{} cannot be launched: {reason}", model.name()))?
-                .to_path_buf();
-            let outcome = Run {
-                db: &self.db,
-                config: &self.config,
-                binary: &binary,
-                child_path: &self.child_path,
-                model,
-                attempt,
-                prompt: &prompt,
-                working_dir: &run_dir,
-                progress,
-                cancel,
-                worker: worker
-                    .as_ref()
-                    .filter(|_| matches!(model, Backend::Codex | Backend::Claude | Backend::Agy)),
-                account,
-                isolated_from,
-                model_name: request
-                    .model_name
-                    .as_deref()
-                    .filter(|_| request.preferred_model == Some(model)),
-            }
-            .execute()
-            .await?;
+            let outcome = if model == Backend::Ollama {
+                crate::local::edit_task(self, &request, &run_dir, attempt, progress, cancel).await?
+            } else {
+                let binary = self
+                    .binary(model)
+                    .map_err(|reason| anyhow!("{} cannot be launched: {reason}", model.name()))?
+                    .to_path_buf();
+                Run {
+                    request: &request,
+                    db: &self.db,
+                    config: &self.config,
+                    binary: &binary,
+                    child_path: &self.child_path,
+                    model,
+                    attempt,
+                    prompt: &prompt,
+                    working_dir: &run_dir,
+                    progress,
+                    cancel,
+                    worker: worker.as_ref().filter(|_| {
+                        matches!(model, Backend::Codex | Backend::Claude | Backend::Agy)
+                    }),
+                    account,
+                    isolated_from,
+                    model_name: request
+                        .model_name
+                        .as_deref()
+                        .filter(|_| request.preferred_model == Some(model)),
+                }
+                .execute()
+                .await?
+            };
             match outcome {
                 Outcome::Completed => return Finish::done("completed", None, None),
                 Outcome::Cancelled => {
@@ -1061,10 +1113,11 @@ impl Router {
                 // Another login of the same backend can take over a spent account's work.
                 Outcome::RateLimited
                     if account.is_some()
+                        && self.config.routing.quota_backoff_seconds > 0
                         && self
                             .accounts
                             .choose(&self.db, model, self.config.backend(model), now())
-                            .is_some() => {}
+                            .is_some_and(|next| Some(&next.name) != account.map(|a| &a.name)) => {}
                 _ => tried.push(model),
             }
 
@@ -1076,10 +1129,17 @@ impl Router {
                 .attempts
                 .last()
                 .ok_or_else(|| anyhow!("attempt disappeared from database"))?;
-            // agy failing for any reason (quota, unfinished work, a crash) goes back to the
-            // orchestrator rather than on to another cloud CLI: the orchestrator re-splits the
-            // work between the local model and Claude, which it can do better than a blind retry.
-            if model == Backend::Agy && tried.last() == Some(&Backend::Agy) {
+            // The native editor already consumed its bounded tool/repair budget.
+            if model == Backend::Ollama || request.no_failover {
+                return Finish::done(outcome.status(), last.reason.as_deref(), None);
+            }
+            // A selected agy failure goes back to the orchestrator. An automatic
+            // route can still recover from an exhausted agy account.
+            if model == Backend::Agy
+                && tried.last() == Some(&Backend::Agy)
+                && !(outcome == Outcome::RateLimited
+                    && request.preferred_model != Some(Backend::Agy))
+            {
                 let why = snapshot
                     .attempts
                     .iter()
@@ -1093,7 +1153,7 @@ impl Router {
                     .collect::<Vec<_>>()
                     .join("; ");
                 let reason = format!(
-                    "agy did not finish (attempts: {why}). Santaro returned the task instead of failing over. Re-route it yourself: send small or mechanical parts with preferred_model=\"opencode\" (the local model) and the rest with preferred_model=\"claude\". Check the working directory for partial changes first."
+                    "agy did not finish (attempts: {why}). Check for partial changes before retrying. Use preferred_model=\"ollama\" for local work or preferred_model=\"claude\" for another CLI."
                 );
                 let status = if remaining.is_some() || outcome == Outcome::Incomplete {
                     Outcome::Incomplete.status()
@@ -1193,7 +1253,8 @@ impl Router {
             }
             let _guard = self.db.lock_admission()?;
             let time = now();
-            match self.select(category, None, false, &tried, time)? {
+            let rotate = (!tried.contains(&model)).then_some(model);
+            match self.select(category, rotate, false, &tried, time)? {
                 Selection::Ready(next) => {
                     model = next;
                     attempt = self.reserve(&id, category, model, &prompt, time, &request)?;
@@ -1315,7 +1376,7 @@ mod depth_tests {
 const LOCAL_TRIES: usize = 3;
 
 fn local_only(preferred: Option<Backend>) -> bool {
-    preferred == Some(Backend::Opencode)
+    preferred.is_some_and(Backend::is_local)
 }
 
 #[cfg(test)]

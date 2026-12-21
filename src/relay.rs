@@ -58,7 +58,12 @@ impl Relay {
     /// Listens on 127.0.0.1. Each subtask runs `exe delegate` in `dir`, on the local model,
     /// with `env` added: the worker's identity, so the subtask links to it in Baton and may
     /// use the files it claimed.
-    pub async fn start(exe: PathBuf, dir: PathBuf, env: Vec<(String, String)>) -> Result<Self> {
+    pub async fn start(
+        exe: PathBuf,
+        dir: PathBuf,
+        env: Vec<(String, String)>,
+        check: Option<ParentCheck>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}/delegate", listener.local_addr()?);
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -68,6 +73,7 @@ impl Relay {
             dir,
             env,
             token: token.clone(),
+            check,
         };
         let cancelled = stop.clone();
         tokio::spawn(async move {
@@ -109,7 +115,24 @@ impl Relay {
     }
 }
 
+/// Only the outer request supplies verification. Never accept a command over HTTP.
+pub struct ParentCheck {
+    pub files: Vec<String>,
+    pub reads: Vec<String>,
+    pub command: String,
+}
+
+impl ParentCheck {
+    fn applies(&self, task: &Subtask) -> bool {
+        !task.read_only
+            && !self.files.is_empty()
+            && self.files == task.files
+            && self.reads == task.reads
+    }
+}
+
 struct Serving {
+    check: Option<ParentCheck>,
     exe: PathBuf,
     dir: PathBuf,
     env: Vec<(String, String)>,
@@ -160,10 +183,15 @@ impl Serving {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::write(&prompt_file, &subtask.prompt)?;
+        let mut args = delegate_args(&self.dir, &prompt_file, subtask);
+        if let Some(check) = self.check.as_ref().filter(|check| check.applies(subtask)) {
+            args.extend(["--verify".to_owned(), check.command.clone()]);
+        }
         let output = tokio::process::Command::new(&self.exe)
-            .args(delegate_args(&self.dir, &prompt_file, subtask))
+            .args(args)
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             // The child routes the subtask itself; it must not find this relay again.
+            .env("SANTARO_RELAY_CHILD", "1")
             .env_remove(URL_VAR)
             .env_remove(TOKEN_VAR)
             .stdin(Stdio::null())
@@ -192,7 +220,7 @@ fn delegate_args(dir: &Path, prompt_file: &Path, subtask: &Subtask) -> Vec<Strin
         "--prompt-file".into(),
         prompt_file.display().to_string(),
         "--model".into(),
-        "opencode".into(),
+        "ollama".into(),
     ];
     for (flag, list) in [
         ("--files", &subtask.files),
@@ -287,6 +315,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_identical_edit_inherits_parent_verification() {
+        let check = ParentCheck {
+            files: vec!["src".into()],
+            reads: vec!["tests".into()],
+            command: "cargo test".into(),
+        };
+        let mut request = Subtask {
+            files: check.files.clone(),
+            reads: check.reads.clone(),
+            ..Default::default()
+        };
+        assert!(check.applies(&request));
+        request.read_only = true;
+        assert!(!check.applies(&request));
+        request.read_only = false;
+        request.reads.clear();
+        assert!(!check.applies(&request));
+        request.reads = check.reads.clone();
+        request.files.push("extra".into());
+        assert!(!check.applies(&request));
+    }
+
+    #[test]
     fn relayed_subtasks_always_go_to_the_local_model_in_the_workers_directory() {
         let subtask = Subtask {
             prompt: "x".into(),
@@ -298,7 +349,7 @@ mod tests {
         let args = delegate_args(Path::new("/work"), Path::new("/tmp/p.txt"), &subtask);
         let joined = args.join(" ");
         assert!(joined.contains("--dir /work"), "{joined}");
-        assert!(joined.contains("--model opencode"), "{joined}");
+        assert!(joined.contains("--model ollama"), "{joined}");
         assert!(joined.contains("--files a.py,b.py"), "{joined}");
         assert!(joined.contains("--read-only"), "{joined}");
         assert!(joined.contains("--title tests"), "{joined}");
@@ -307,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_requests_without_the_token() {
-        let relay = Relay::start("missing-exe".into(), ".".into(), Vec::new())
+        let relay = Relay::start("missing-exe".into(), ".".into(), Vec::new(), None)
             .await
             .unwrap();
         let response = reqwest::Client::builder()
@@ -330,9 +381,14 @@ mod tests {
     #[tokio::test]
     async fn runs_an_authorized_subtask_and_reports_a_failed_one() {
         // A missing executable: the request is accepted and the launch failure comes back.
-        let relay = Relay::start("santaro-relay-missing-exe".into(), ".".into(), Vec::new())
-            .await
-            .unwrap();
+        let relay = Relay::start(
+            "santaro-relay-missing-exe".into(),
+            ".".into(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
         let response = reqwest::Client::builder()
             .no_proxy()
             .build()

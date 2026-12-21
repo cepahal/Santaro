@@ -18,4 +18,8 @@ jobs:
           path: |
             target/release/santaro-router
             target/release/santaro-router.exe
+            target/release/santaro
+            target/release/santaro.exe
+            config.example.toml
+            README.md
           if-no-files-found: ignore

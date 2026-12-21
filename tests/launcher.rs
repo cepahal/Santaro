@@ -31,6 +31,12 @@ impl Host {
             .env("SANTARO_WORKER", worker)
             .env("SANTARO_CONFIG", config)
             .env("CODEX_HOME", dir)
+            .env("USERPROFILE", dir)
+            .env("HOME", dir)
+            .env("LOCALAPPDATA", dir)
+            .env("ProgramFiles", dir)
+            .env("npm_config_prefix", dir)
+            .env("PATH", dir)
             .env("AGENTLINK_HOME", dir)
             .env("BATON_AUTOSTART", "0")
             .env("BATON_PORT", closed.to_string())
@@ -138,12 +144,21 @@ fn config(dir: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Changes the build's bytes and timestamp the way a cargo rebuild does. Trailing bytes after a
-/// PE or ELF image do not stop it from running.
-fn rebuild(worker: &Path) -> Result<()> {
+/// Simulate deployment by replacing a directory entry, never editing a running image.
+fn replace_build(worker: &Path, broken: bool) -> Result<()> {
     thread::sleep(Duration::from_millis(1100));
-    let mut file = fs::OpenOptions::new().append(true).open(worker)?;
-    file.write_all(b"\0rebuilt")?;
+    let retired = worker.with_extension(if broken { "previous" } else { "initial" });
+    fs::rename(worker, retired)?;
+    if broken {
+        fs::write(worker, b"not a program")?;
+    } else {
+        fs::copy(env!("CARGO_BIN_EXE_santaro-router"), worker)?;
+        // CopyFile on Windows preserves the previous build's timestamp.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(worker)?
+            .set_modified(std::time::SystemTime::now())?;
+    }
     Ok(())
 }
 
@@ -173,8 +188,8 @@ fn swaps_in_new_builds_and_keeps_serving_when_one_is_broken() -> Result<()> {
     host.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
     assert!(host.tool_names()?.contains(&"route_task".to_owned()));
 
-    // The build under the launcher is not locked: it can be rewritten while in use.
-    rebuild(&worker)?;
+    // An update replaces the worker between requests.
+    replace_build(&worker, false)?;
     host.wait_for("tools/list_changed", |n| {
         n["method"] == "notifications/tools/list_changed"
     })?;
@@ -182,8 +197,7 @@ fn swaps_in_new_builds_and_keeps_serving_when_one_is_broken() -> Result<()> {
     assert!(host.tool_names()?.contains(&"list_models".to_owned()));
 
     // A build that cannot start is reported and the running router keeps serving.
-    thread::sleep(Duration::from_millis(1100));
-    fs::write(&worker, b"not a program")?;
+    replace_build(&worker, true)?;
     let error = host.wait_for("an error log message", |n| {
         n["method"] == "notifications/message" && n["params"]["level"] == "error"
     })?;
@@ -194,7 +208,7 @@ fn swaps_in_new_builds_and_keeps_serving_when_one_is_broken() -> Result<()> {
 }
 
 #[test]
-fn a_host_launching_the_router_directly_gets_the_launcher_and_an_unlocked_build() -> Result<()> {
+fn a_host_launching_the_router_directly_gets_the_launcher_and_reload_notifications() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ext = if cfg!(windows) { ".exe" } else { "" };
     let router = dir.path().join(format!("santaro-router{ext}"));
@@ -211,6 +225,12 @@ fn a_host_launching_the_router_directly_gets_the_launcher_and_an_unlocked_build(
     let mut child = Command::new(&router)
         .env("SANTARO_CONFIG", &config)
         .env("CODEX_HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("HOME", dir.path())
+        .env("LOCALAPPDATA", dir.path())
+        .env("ProgramFiles", dir.path())
+        .env("npm_config_prefix", dir.path())
+        .env("PATH", dir.path())
         .env("AGENTLINK_HOME", dir.path())
         .env("BATON_AUTOSTART", "0")
         .env("BATON_PORT", closed.to_string())
@@ -247,8 +267,8 @@ fn a_host_launching_the_router_directly_gets_the_launcher_and_an_unlocked_build(
     // Only the launcher adds listChanged.
     assert_eq!(init["capabilities"]["tools"]["listChanged"], true, "{init}");
     host.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    // The path the host launched is free for cargo even though it is running.
-    rebuild(&router)?;
+    // The launcher also tracks replacements for direct router clients.
+    replace_build(&router, false)?;
     host.wait_for("tools/list_changed", |n| {
         n["method"] == "notifications/tools/list_changed"
     })?;

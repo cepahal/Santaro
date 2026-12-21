@@ -7,6 +7,7 @@ mod config;
 mod db;
 mod digest;
 mod discovery;
+mod evidence;
 mod hosts;
 mod local;
 mod locate;
@@ -15,9 +16,7 @@ mod observed;
 mod relay;
 mod router;
 mod runner;
-mod selfupdate;
 mod token_usage;
-mod unlock;
 mod version;
 mod workspace;
 
@@ -126,7 +125,7 @@ struct CalibrationRequest {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Delegate a local task to a CLI using the router's quota policy. Split a feature into small, single-purpose subtasks (one file or concern each) and route each separately, sending small or mechanical ones to the local model with preferred_model=\"opencode\"; route one large task only when it cannot be split. Use baton to label each run with a title, identify its conversation with one orchestrator_id, and link it to earlier runs it builds on. route_task vs run_local: route_task is for code changes. It starts the preferred_model backend, and on a quota limit or unfinished work it fails over to other CLIs (codex, then agy or claude), so it is not a way to keep work on the local model. To use only the local model for a code change, pass preferred_model=\"opencode\" (Santaro stops with an error if opencode is not configured, rather than picking another CLI). If agy does not finish, Santaro returns the task to you: split it again between preferred_model=\"opencode\" and preferred_model=\"claude\". run_local is only for shell commands (tests, builds, git status); it never edits code."
+        description = "Delegate a task. For code changes declare files and pass verify (a trusted test command). Edits require changed files. Set read_only=true for a question or review. preferred_model=\"ollama\" pins the native local editor without cloud failover. The legacy name opencode also works. Use async_mode and wait_for_tasks for long work. Check isError and status before continuing."
     )]
     async fn route_task(
         &self,
@@ -145,7 +144,11 @@ impl Server {
             runner::validate_model_name(name).map_err(invalid)?;
         }
         self.check_baton(request.baton.get_or_insert_with(Default::default))?;
-        let job = match self.router.start(request).await.map_err(internal)? {
+        let start = match self.router.start(request).await {
+            Ok(start) => start,
+            Err(err) => return value(json!({"status":"failed","reason": format!("{err:#}")})),
+        };
+        let job = match start {
             Start::Accepted(job) => *job,
             Start::Confirmation(confirmation) => {
                 return value(json!({
@@ -207,11 +210,12 @@ impl Server {
     }
 
     #[tool(
-        description = "Run shell commands (tests, builds, docker, servers, HTTP checks, git status) in a working directory through the local model. The orchestrator must use this instead of running any command itself. Give a goal and, when known, the exact commands; long-running servers go in background_commands. Returns a short summary and output tails. Not for code changes: those go to route_task (preferred_model=\"opencode\" keeps them on the local model)."
+        description = "Run shell commands (tests, builds, docker, servers, HTTP checks, git status) in a working directory through the local model. The orchestrator must use this instead of running any command itself. Give a goal and, when known, the exact commands; long-running servers go in background_commands. Returns a short summary and output tails. For native Ollama edits supply files (writable paths), optional reads and verify instead of commands. Edit mode returns a route_task result."
     )]
     async fn run_local(
         &self,
         Parameters(mut request): Parameters<local::LocalRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         if request.goal.trim().is_empty() || request.goal.contains('\0') {
             return Err(invalid("goal must be nonempty and contain no NUL"));
@@ -220,6 +224,40 @@ impl Server {
             return Err(invalid(
                 "working_dir must be an absolute path to an existing directory",
             ));
+        }
+        if !request.files.is_empty() {
+            if !request.commands.is_empty()
+                || !request.background_commands.is_empty()
+                || request.max_steps.is_some()
+            {
+                return Err(invalid(
+                    "Use verify with files. commands, background_commands and max_steps are for shell mode.",
+                ));
+            }
+            return self
+                .route_task(
+                    Parameters(RouteRequest {
+                        prompt: request.goal,
+                        working_dir: request.working_dir,
+                        task_hint: None,
+                        preferred_model: Some(Backend::Ollama),
+                        no_failover: true,
+                        model_name: request.model,
+                        force_override: false,
+                        async_mode: request.async_mode,
+                        baton: request.baton,
+                        files: request.files,
+                        reads: request.reads,
+                        intents: vec![],
+                        read_only: false,
+                        verify: request.verify,
+                    }),
+                    context,
+                )
+                .await;
+        }
+        if !request.reads.is_empty() || request.verify.is_some() {
+            return Err(invalid("File editing requires files"));
         }
         if request.commands.len() + request.background_commands.len() > 40 {
             return Err(invalid("At most 40 commands per run_local call"));
@@ -285,10 +323,25 @@ impl Server {
             .local
             .enabled
             .then(|| check(&config.local.model, "[local].model"));
+        let mut backends = serde_json::Map::new();
+        for backend in config
+            .models()
+            .into_iter()
+            .filter(|b| *b != Backend::Ollama)
+        {
+            backends.insert(
+                backend.name().into(),
+                match self.router.binary(backend) {
+                    Ok(path) => json!({"binary":path}),
+                    Err(reason) => json!({"error":reason}),
+                },
+            );
+        }
         value(json!({
+            "backends":backends,
             "models": inventory.models,
             "errors": inventory.errors,
-            "configured": { "classifier": classifier, "run_local": local, "config_file": crate::config::Config::path_hint() },
+            "configured": { "classifier": classifier, "run_local": local, "config_file": config.source },
         }))
     }
 
@@ -598,7 +651,7 @@ impl Server {
                 "implementation, and review work through route_task when I give you a concrete task and ",
                 "a working directory, and do none of the task work yourself. Break every task into small, ",
                 "single-purpose subtasks (one file or concern each) before routing; send small or ",
-                "mechanical ones to the local model (preferred_model=\"opencode\") and keep the larger ",
+                "mechanical ones to the local model (preferred_model=\"ollama\") and keep the larger ",
                 "models for the parts that need them. Route one large task only when it cannot be split, ",
                 "and say why. Never run shell commands, ",
                 "tests, builds, servers, or HTTP checks yourself, with any tool: send every command to ",
@@ -611,7 +664,7 @@ impl Server {
                 "the same time in isolated git worktrees, merging each back when it finishes; a task ",
                 "whose merge fails ends as `conflict`, which you settle with integrate_task. Check ",
                 "list_claims to plan subtasks that do not collide. Workers can delegate further: up to ",
-                "three layers, the last being the local Qwen model (preferred_model=\"opencode\"). Wait with ",
+                "three layers, the last being the local Qwen model (preferred_model=\"ollama\"). Wait with ",
                 "wait_for_tasks, not by polling get_task_status, and keep waiting while work remains. ",
                 "Cancel tasks that stall or go wrong with cancel_task. If confirmation is required and ",
                 "a spillover backend is offered, re-route to the first spillover without asking; ask me ",
@@ -673,7 +726,7 @@ impl ServerHandler for Server {
             let mut text = concat!(
                 "Route work only when requested. Use delegate_mode to opt in per chat. ",
                 "When orchestrating, never run commands yourself: use run_local for every shell command. ",
-                "Code changes go to route_task, which can fail over to other CLIs; preferred_model=\"opencode\" keeps a change on the local model."
+                "Code changes go to route_task, which can fail over to other CLIs; preferred_model=\"ollama\" keeps a change on the local model."
             )
             .to_owned();
             if let Some(warning) = version::warning() {
@@ -791,7 +844,20 @@ fn value<T: Serialize>(value: T) -> Result<CallToolResult, ErrorData> {
     {
         object.insert("santaro_warning".into(), json!(warning));
     }
-    Ok(CallToolResult::structured(value))
+    let failed = |item: &serde_json::Value| {
+        item["status"]
+            .as_str()
+            .is_some_and(|s| !matches!(s, "accepted" | "running" | "queued" | "completed"))
+    };
+    if failed(&value)
+        || value["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(failed))
+    {
+        Ok(CallToolResult::structured_error(value))
+    } else {
+        Ok(CallToolResult::structured(value))
+    }
 }
 
 fn invalid(message: &'static str) -> ErrorData {
@@ -814,8 +880,12 @@ fn internal(error: impl std::fmt::Display) -> ErrorData {
 async fn delegate(args: &[String]) -> anyhow::Result<()> {
     let mut dir = None;
     let mut prompt_file = None;
+    let mut verify = None;
     let mut model = None;
+    let mut model_name = None;
+    let mut standalone = false;
     let (mut files, mut reads, mut intents) = (Vec::new(), Vec::new(), Vec::new());
+    let mut no_failover = false;
     let mut read_only = false;
     let mut title = None;
     let list = |value: &str| -> Vec<String> {
@@ -843,11 +913,19 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
                     Backend::parse(&name).ok_or_else(|| anyhow::anyhow!("unknown model {name}"))?,
                 );
             }
+            "--standalone" => standalone = true,
+            "--model-name" => {
+                let name = next()?;
+                runner::validate_model_name(&name).map_err(anyhow::Error::msg)?;
+                model_name = Some(name);
+            }
+            "--verify" => verify = Some(next()?),
             "--files" => files = list(&next()?),
             "--reads" => reads = list(&next()?),
             "--intents" => intents = list(&next()?),
             "--title" => title = Some(next()?),
             "--read-only" => read_only = true,
+            "--no-failover" => no_failover = true,
             other => anyhow::bail!("unknown option {other}"),
         }
     }
@@ -872,6 +950,10 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         read_only,
         title,
     };
+    anyhow::ensure!(
+        verify.is_none() || std::env::var_os(relay::URL_VAR).is_none(),
+        "Verification commands must be supplied by the parent, never via the relay"
+    );
     if let Some(result) = relay::forward(&subtask).await {
         print!("{}", result?);
         return Ok(());
@@ -884,7 +966,20 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         read_only,
         title,
     } = subtask;
-    let router = Arc::new(startup(|| Router::new(Config::load()?))?);
+    anyhow::ensure!(
+        std::env::var("SANTARO_PARENT_BACKEND").as_deref() != Ok("codex")
+            || std::env::var_os("SANTARO_RELAY_CHILD").is_some(),
+        "Codex delegation requires the Santaro relay. Check routing.codex_relay and worker environment."
+    );
+    anyhow::ensure!(
+        model_name.is_none() || model.is_some(),
+        "--model-name needs --model"
+    );
+    let mut config = Config::load()?;
+    if standalone {
+        config.routing.worker_delegation = false;
+    }
+    let router = Arc::new(Router::new(config)?);
     let worker = std::env::var("SANTARO_WORKER_TASK")
         .ok()
         .filter(|id| id.parse::<uuid::Uuid>().is_ok());
@@ -893,7 +988,9 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         working_dir: dir,
         task_hint: None,
         preferred_model: model,
-        model_name: None,
+        no_failover,
+        verify,
+        model_name,
         force_override: false,
         async_mode: false,
         baton: Some(router::BatonContext {
@@ -925,6 +1022,12 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         Start::Unavailable(reason) => json!({ "status": "unavailable", "reason": reason }),
     };
     println!("{}", serde_json::to_string_pretty(&output)?);
+    anyhow::ensure!(
+        output["status"] == "completed",
+        "Santaro {}: {}",
+        output["status"].as_str().unwrap_or("failed"),
+        output["reason"].as_str().unwrap_or("see task digest")
+    );
     Ok(())
 }
 
@@ -983,10 +1086,6 @@ fn hand_off_to_launcher() -> Option<i32> {
     if !launcher.is_file() {
         return None;
     }
-    // Free target/release/santaro-router.exe for cargo while this process waits.
-    if let Err(error) = unlock::unlock_self() {
-        tracing::warn!(%error, "Could not move the running router aside; cargo cannot replace it until it exits");
-    }
     let status = std::process::Command::new(&launcher)
         .args(std::env::args_os().skip(1))
         .env("SANTARO_WORKER", &exe)
@@ -1000,18 +1099,12 @@ fn hand_off_to_launcher() -> Option<i32> {
     }
 }
 
-/// Runs a startup step; on failure, a stale build rebuilds itself and runs the new one instead.
-fn startup<T>(step: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    step().inspect_err(selfupdate::recover)
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    selfupdate::sweep();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("install-hosts") {
         return install_hosts(&args[1..]);
@@ -1022,10 +1115,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(code) = hand_off_to_launcher() {
         std::process::exit(code);
     }
-    let (directory, router) = startup(|| {
-        let config = Config::load()?;
-        Ok((config.state_dir()?, Router::new(config)?))
-    })?;
+    let config = Config::load()?;
+    let directory = config.state_dir()?;
+    let router = Router::new(config)?;
     let router = Arc::new(router);
     let bridge = bridge::Bridge::start(directory, router.clone());
     let result = async {

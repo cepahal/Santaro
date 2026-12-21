@@ -19,7 +19,7 @@ pub fn home_var(model: Backend) -> Option<&'static str> {
     match model {
         Backend::Codex => Some("CODEX_HOME"),
         Backend::Claude => Some("CLAUDE_CONFIG_DIR"),
-        Backend::Agy | Backend::Opencode => None,
+        Backend::Agy | Backend::Ollama | Backend::Opencode => None,
     }
 }
 

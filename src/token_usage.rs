@@ -35,7 +35,7 @@ impl TokenCounter {
             && let Some(tokens) = tokens(model, &record)
         {
             self.total = Some(match model {
-                Backend::Codex | Backend::Opencode => {
+                Backend::Codex | Backend::Ollama | Backend::Opencode => {
                     self.total.unwrap_or(0).saturating_add(tokens)
                 }
                 Backend::Agy | Backend::Claude => tokens,

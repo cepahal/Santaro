@@ -1,0 +1,20 @@
+class Inventory:
+    def __init__(self):
+        self.items = {}
+
+    def add(self, name, qty):
+        if qty <= 0:
+            raise ValueError("qty must be positive")
+        self.items[name] = qty
+
+    def remove(self, name, qty):
+        have = self.items.get(name, 0)
+        if qty > have:
+            raise KeyError(name)
+        self.items[name] = have - qty
+
+    def total(self):
+        return len(self.items)
+
+    def low_stock(self, threshold):
+        return [n for n, q in self.items.items() if q < threshold]

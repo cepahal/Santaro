@@ -96,6 +96,7 @@ impl Tail {
 }
 
 pub struct Run<'a> {
+    pub request: &'a crate::router::RouteRequest,
     pub db: &'a Db,
     pub config: &'a Config,
     /// The executable to launch, resolved by `locate`. It is the configured `binary` unless that
@@ -142,7 +143,7 @@ fn model_args(model: Backend, name: &str, args: &mut Vec<String>) {
             args.push("--model".into());
             args.push(name.into());
         }
-        Backend::Agy => {}
+        Backend::Agy | Backend::Ollama => {}
     }
 }
 
@@ -177,7 +178,7 @@ impl WorkerLink {
     /// Who this worker's own subtasks may go to.
     fn targets(&self, model: Backend) -> String {
         if self.depth + 1 >= self.max_depth {
-            "the local model only (preferred_model=\"opencode\"; it cannot delegate further)".into()
+            "the local model only (preferred_model=\"ollama\"; it cannot delegate further)".into()
         } else {
             let others = [Backend::Codex, Backend::Agy, Backend::Claude]
                 .into_iter()
@@ -186,7 +187,7 @@ impl WorkerLink {
                 .collect::<Vec<_>>()
                 .join(" or ");
             format!(
-                "{others} (each may hand pieces on to the local model), or the local model directly (preferred_model=\"opencode\")"
+                "{others} (each may hand pieces on to the local model), or the local model directly (preferred_model=\"ollama\")"
             )
         }
     }
@@ -218,7 +219,7 @@ fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> Stri
         let exe = router_exe().display().to_string();
         let dir = working_dir.display();
         return format!(
-            "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model opencode|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
+            "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model ollama|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
         );
     }
     format!(
@@ -249,6 +250,8 @@ fn isolation_note() -> &'static str {
 
 impl Run<'_> {
     pub async fn execute(self) -> Result<Outcome> {
+        let evidence =
+            crate::evidence::Snapshot::capture(self.request, self.working_dir, self.config);
         let backend = self.config.backend(self.model);
         let routing = &self.config.routing;
         let started = Instant::now();
@@ -259,6 +262,16 @@ impl Run<'_> {
             with_note = format!("{}{NO_COMMANDS}", self.prompt);
             &with_note
         };
+        let guidance = if self.request.read_only {
+            "\nRead-only task. Do not create, modify or delete files.".to_owned()
+        } else {
+            format!(
+                "\nDeclared edit paths (empty means project): {:?}. Read-only inputs: {:?}.",
+                self.request.files, self.request.reads
+            )
+        };
+        let with_claims = format!("{prompt}{guidance}");
+        let prompt = &with_claims[..];
         let mut tokens = TokenCounter::default();
         let mut inspector = StdoutInspector::default();
         let mut stdout = Tail::new(routing.output_bytes_per_stream);
@@ -272,7 +285,9 @@ impl Run<'_> {
         };
         let with_tools;
         let keegan = crate::discovery::keegan_hint(self.working_dir).unwrap_or_default();
-        let delegating = self.worker.filter(|worker| worker.delegates());
+        let delegating = self
+            .worker
+            .filter(|worker| worker.delegates() && backend.run_commands && !self.request.read_only);
         let isolated = self.isolated_from;
         let prompt = if delegating.is_some() || isolated.is_some() || !keegan.is_empty() {
             let tools = delegating
@@ -323,12 +338,21 @@ impl Run<'_> {
         }
         // agy and Codex delegate through `santaro-router delegate`, which reads who it is from
         // the environment it inherits. Codex's goes to a relay that runs it outside the sandbox.
-        let relay = match delegating.filter(|_| self.model == Backend::Codex) {
+        let relay = match delegating.filter(|_| self.model == Backend::Codex && routing.codex_relay)
+        {
             Some(worker) => Some(
                 crate::relay::Relay::start(
                     router_exe(),
                     self.working_dir.to_path_buf(),
                     worker_env(self.model, worker),
+                    self.request
+                        .verify
+                        .as_ref()
+                        .map(|command| crate::relay::ParentCheck {
+                            files: self.request.files.clone(),
+                            reads: self.request.reads.clone(),
+                            command: command.clone(),
+                        }),
                 )
                 .await?,
             ),
@@ -347,6 +371,17 @@ impl Run<'_> {
                 .current_dir(self.working_dir)
                 // Some CLIs (opencode) take their project from an inherited PWD over the real cwd.
                 .env("PWD", self.working_dir);
+            if self.model == Backend::Codex {
+                // The app's registered Core process has package identity. A separate
+                // codex exec process must initialize its own workspace sandbox.
+                command
+                    .env_remove("CODEX_WINDOWS_REGISTERED_CORE")
+                    .env_remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY")
+                    .env_remove("CODEX_THREAD_ID")
+                    .env_remove("CODEX_SESSION_ID")
+                    .env_remove("CODEX_MCP_PARENT_PID")
+                    .env_remove("CODEX_MCP_PARENT_BINDING");
+            }
             for (key, value) in &agy_env {
                 command.env(key, value);
             }
@@ -594,6 +629,59 @@ impl Run<'_> {
                 None => (Outcome::Failed, Some("CLI exit status unavailable".into())),
             },
         };
+        let (outcome, reason) = if outcome == Outcome::Completed {
+            let check = async {
+                evidence?.check(self.request, self.working_dir, self.config)?;
+                if let Some(command) = &self.request.verify {
+                    let output = crate::local::verify(
+                        self.db,
+                        self.config,
+                        self.child_path,
+                        command,
+                        self.working_dir,
+                    )
+                    .await?;
+                    stdout.push(
+                        format!(
+                            "\n{}\n",
+                            serde_json::json!({"type":"verification","output":output})
+                        )
+                        .as_bytes(),
+                        false,
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                () = self.cancel.cancelled() => (Outcome::Cancelled,Some("Request cancelled".into())),
+                result = check => match result {
+                    Ok(()) => (outcome,reason),
+                    Err(err) => (Outcome::Incomplete,Some(format!("{err:#}"))),
+                }
+            }
+        } else {
+            (outcome, reason)
+        };
+        let reason = if outcome == Outcome::RateLimited && self.model == Backend::Agy {
+            String::from_utf8_lossy(stdout.bytes.make_contiguous())
+                .lines()
+                .rev()
+                .find_map(|line| {
+                    let event: Value = serde_json::from_str(line).ok()?;
+                    if event["event"] != "result" {
+                        return None;
+                    }
+                    event["result"]["error"].as_str().map(|detail| {
+                        format!(
+                            "agy quota: {}",
+                            detail.chars().take(500).collect::<String>()
+                        )
+                    })
+                })
+                .or(reason)
+        } else {
+            reason
+        };
         let cooldown = match outcome {
             // Only this account is spent; the router decides when the whole backend is.
             Outcome::RateLimited if self.account.is_some() => {
@@ -644,7 +732,7 @@ impl Run<'_> {
                 let sessions = observed::codex_sessions_dir()?;
                 observed::codex_latest_for(&sessions, thread).map(|(_, reading)| reading)
             }
-            Backend::Agy | Backend::Opencode => None,
+            Backend::Agy | Backend::Opencode | Backend::Ollama => None,
         }
     }
 }
@@ -660,7 +748,9 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
         env.push(("SANTARO_ORCHESTRATOR_ID".into(), id.clone()));
     }
     // The worker's router reads the config this one chose, not whatever the variables say.
-    if let Ok(path) = crate::config::Config::path() {
+    if let Ok(path) = crate::config::Config::path()
+        && path.is_file()
+    {
         env.push(("SANTARO_CONFIG".into(), path.display().to_string()));
     }
     for key in [
@@ -696,7 +786,7 @@ fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
             args.push("--mcp-config".into());
             args.push(config.to_string());
         }
-        Backend::Agy | Backend::Codex | Backend::Opencode => {}
+        Backend::Agy | Backend::Codex | Backend::Opencode | Backend::Ollama => {}
     }
 }
 
@@ -931,6 +1021,7 @@ fn is_quota_event(model: Backend, record: &Value) -> bool {
             }
             _ => false,
         },
+        Backend::Ollama => false,
         Backend::Opencode => {
             record["type"].as_str() == Some("error")
                 && QUOTA_MESSAGE.is_match(record.to_string().as_bytes())
@@ -977,8 +1068,14 @@ fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> 
             return None;
         }
     }
-    has_denied_actions
-        .then(|| "Backend reported denied actions without SANTARO_STATUS: COMPLETE".into())
+    Some(
+        if has_denied_actions {
+            "Backend reported denied actions without SANTARO_STATUS: COMPLETE"
+        } else {
+            "Backend did not confirm completion with SANTARO_STATUS: COMPLETE"
+        }
+        .into(),
+    )
 }
 
 #[cfg(test)]
@@ -1159,7 +1256,7 @@ mod tests {
         let long = format!("SANTARO_STATUS: INCOMPLETE {}", "é".repeat(MAX_REASON));
         assert!(classify_completion(Some(&long), false).unwrap().len() <= MAX_REASON);
         assert!(classify_completion(None, false).is_some());
-        assert_eq!(classify_completion(Some("Answer only."), false), None);
+        assert!(classify_completion(Some("Answer only."), false).is_some());
     }
 
     #[test]

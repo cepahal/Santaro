@@ -1,0 +1,32 @@
+from inventory import Inventory
+
+def test_add_accumulates():
+    inv = Inventory(); inv.add("a", 2); inv.add("a", 3)
+    assert inv.items["a"] == 5
+
+def test_remove_to_zero_deletes():
+    inv = Inventory(); inv.add("a", 2); inv.remove("a", 2)
+    assert "a" not in inv.items
+
+def test_remove_too_many_is_value_error():
+    inv = Inventory(); inv.add("a", 1)
+    try:
+        inv.remove("a", 5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+
+def test_total_counts_units():
+    inv = Inventory(); inv.add("a", 2); inv.add("b", 3)
+    assert inv.total() == 5
+
+def test_low_stock_inclusive_sorted():
+    inv = Inventory(); inv.add("b", 2); inv.add("a", 1); inv.add("c", 9)
+    assert inv.low_stock(2) == ["a", "b"]
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")

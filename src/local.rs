@@ -5,6 +5,7 @@
 //! runs one command at a time, then summarizes. Every step is saved like a
 //! backend attempt (model `local`), so Baton shows the run under My Sessions.
 
+mod editor;
 use crate::{
     classifier::ollama_url,
     config::{Config, LocalConfig},
@@ -12,6 +13,7 @@ use crate::{
     router::BatonContext,
 };
 use anyhow::{Context, Result, ensure};
+pub use editor::edit_task;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use regex::Regex;
 use rmcp::schemars::{self, JsonSchema};
@@ -77,6 +79,14 @@ pub struct LocalRequest {
     /// Exact commands to run in order. Leave empty to let the local model choose.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// Supply writable project-relative files to use native editing instead of shell mode.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Read-only inputs for file edits (such as existing tests).
+    #[serde(default)]
+    pub reads: Vec<String>,
+    /// Trusted verification command for file edits.
+    pub verify: Option<String>,
     /// Long-running commands (dev servers) to start in the background before `commands`.
     #[serde(default)]
     pub background_commands: Vec<String>,
@@ -148,12 +158,16 @@ const SAMPLING: [(f64, f64); 3] = [(0.0, 1.0), (0.0, 1.15), (0.6, 1.15)];
 const MAX_REPLY_TOKENS: u32 = 2048;
 /// Loading a model from disk can take minutes on a busy machine; the per-request timeout
 /// is for answers, so the load gets its own, longer one.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTEXT: u32 = 16384;
 
 impl Model {
     fn new(config: &Config, name: Option<&str>) -> Result<Self> {
         let local = &config.local;
+        ensure!(
+            !crate::config::custom_model(name.unwrap_or(&local.model)),
+            "Custom Santaro models are disabled"
+        );
         let endpoint = local
             .endpoint
             .clone()
@@ -505,13 +519,8 @@ impl Local<'_> {
         // The model chooses every step from here, so a missing model is a hard stop with the
         // installed list rather than a vague HTTP error. (With explicit commands above, it
         // only writes the summary, and a summary failure is reported in it.)
-        let inventory = crate::models::discover(self.config).await;
-        let setting = if request.model.is_some() {
-            "run_local's model"
-        } else {
-            "[local].model in the Santaro config"
-        };
-        crate::models::require_ollama(&inventory, name, setting)?;
+        editor::preflight(self.config, name, recorder).await?;
+
         model.load().await?;
         let max_steps = request
             .max_steps
@@ -541,10 +550,18 @@ impl Local<'_> {
                     } else {
                         decision.summary
                     };
-                    recorder.record(
-                        json!({"type": "message", "text": summary, "success": decision.success}),
-                    )?;
-                    return Ok((decision.success, summary, reports));
+                    let success = decision.success && reports_succeeded(&reports);
+                    let summary = if decision.success && !success {
+                        format!(
+                            "Command evidence does not support completion. {}",
+                            mechanical(&reports)
+                        )
+                    } else {
+                        summary
+                    };
+                    recorder
+                        .record(json!({"type": "message", "text": summary, "success": success}))?;
+                    return Ok((success, summary, reports));
                 }
                 action @ ("run" | "start") => {
                     // A model that reruns the command it just ran is stuck; more steps only
@@ -586,11 +603,11 @@ impl Local<'_> {
                 }
             }
         }
-        let (success, summary) = self
+        let (_, summary) = self
             .summarize(&model, request, &transcript, &reports, recorder)
             .await;
         let summary = format!("Stopped after {max_steps} steps. {summary}");
-        Ok((success, summary, reports))
+        Ok((false, summary, reports))
     }
 
     fn system_prompt(&self, request: &LocalRequest) -> String {
@@ -622,12 +639,7 @@ impl Local<'_> {
         reports: &[StepReport],
         recorder: &mut Recorder<'_>,
     ) -> (bool, String) {
-        let mechanical_success = !reports.is_empty()
-            && reports.iter().all(|report| {
-                report.refused.is_none()
-                    && !report.timed_out
-                    && report.exit_code.is_none_or(|code| code == 0)
-            });
+        let mechanical_success = reports_succeeded(reports);
         let messages = [
             json!({"role": "system", "content": concat!(
                 "Summarize command results for an orchestrator in at most 6 short lines. ",
@@ -751,10 +763,10 @@ impl Local<'_> {
         let timeout = Duration::from_secs(self.settings().command_timeout_seconds);
         let mut timed_out = false;
         let (out, err, status) = tokio::select! {
-            (out, err) = read_all => {
-                let status = child.wait().await.ok();
-                (out, err, status)
-            }
+            result = async {
+                let (out,err)=read_all.await;
+                (out,err,child.wait().await.ok())
+            } => result,
             () = tokio::time::sleep(timeout) => {
                 timed_out = true;
                 let _ = child.start_kill();
@@ -799,12 +811,18 @@ impl Local<'_> {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             child.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
-        let process = child.spawn().context("starting the background command")?;
+        let mut process = child.spawn().context("starting the background command")?;
         let pid = process.id();
         tokio::time::sleep(START_WAIT).await;
         let output = std::fs::read(&log)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
+        if let Some(status) = process.try_wait()? {
+            anyhow::bail!(
+                "Background command exited early ({status}): {}",
+                tail(&output, 1500)
+            );
+        }
         Ok((
             Some(pid),
             format!(
@@ -813,6 +831,41 @@ impl Local<'_> {
             ),
         ))
     }
+}
+
+fn reports_succeeded(reports: &[StepReport]) -> bool {
+    !reports.is_empty()
+        && reports.iter().all(|r| {
+            r.refused.is_none()
+                && !r.timed_out
+                && (r.exit_code == Some(0) || (r.background && r.pid.is_some()))
+        })
+}
+
+pub async fn verify(
+    db: &Db,
+    config: &Config,
+    child_path: &OsStr,
+    command: &str,
+    dir: &Path,
+) -> Result<String> {
+    let runner = Local {
+        db,
+        config,
+        child_path,
+        logs: PathBuf::new(),
+    };
+    let result = runner
+        .execute(command, dir)
+        .await
+        .context("running verification")?;
+    let output = tail(&result.output, 2000);
+    ensure!(
+        result.exit_code == Some(0) && !result.timed_out,
+        "Verification failed (exit {:?}): {output}",
+        result.exit_code
+    );
+    Ok(output)
 }
 
 fn describe(report: &StepReport) -> String {

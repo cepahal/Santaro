@@ -1,7 +1,7 @@
 # Copy to ~/.config/santaro/config.toml or set SANTARO_CONFIG.
 # On Windows, use native .exe files and TOML literal strings for paths.
 # state_dir = '/absolute/alternate/state/directory'
-extra_path = ['/opt/homebrew/bin', '/usr/local/bin']
+extra_path = []
 
 [routing]
 initially_enabled = true
@@ -16,18 +16,17 @@ output_bytes_per_stream = 65536
 [classifier]
 enabled = true
 endpoint = "http://127.0.0.1:11434"
-model = "qwen3.5:2b"
-timeout_ms = 15000
+model = "qwen3.5:0.8b"
+timeout_ms = 60000
 
 # Capacities and weights are placeholders in local estimate units.
 # Tune to observed use with calibrate_usage.
-# run_local: shell commands for the orchestrator, chosen and summarized by a
-# local Ollama model. The orchestrator never runs commands itself.
+# Native Ollama editing and run_local command execution.
 [local]
 enabled = true
 model = "qwen3.5:4b"
 timeout_ms = 120000
-max_steps = 8
+max_steps = 14
 command_timeout_seconds = 300
 
 # run_commands = false: the CLI's permission mode (acceptEdits / accept-edits /
@@ -35,8 +34,8 @@ command_timeout_seconds = 300
 # file changes only and list the commands for run_local. Set it to true only
 # after giving the CLI args that allow commands.
 [backends.codex]
-binary = '/opt/homebrew/bin/codex'
-args = ["exec", "-c", "approval_policy=\"never\"", "-c", "sandbox_workspace_write.network_access=true", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", "-"]
+binary = "auto"
+args = ["exec", "-c", "features.unified_exec=false", "-c", "approval_policy=\"never\"", "-c", "sandbox_workspace_write.network_access=true", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", "-"]
 stdin_prompt = true
 run_commands = true
 five_hour_capacity = 100
@@ -46,9 +45,9 @@ byte_weight = 0.00025
 second_weight = 0.01
 
 [backends.agy]
-binary = '/Users/yourname/.local/bin/agy'
-args = ["--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "stream-json", "--print={prompt}"]
-run_commands = true
+binary = "auto"
+args = ["--mode", "accept-edits", "--disable-slash-commands", "--output-format", "stream-json", "--print={prompt}"]
+run_commands = false
 five_hour_capacity = 110
 weekly_capacity = 550
 turn_weight = 1
@@ -56,10 +55,10 @@ byte_weight = 0.00025
 second_weight = 0.01
 
 [backends.claude]
-binary = '/Users/yourname/.local/bin/claude'
-args = ["--print", "--permission-mode", "bypassPermissions", "--verbose", "--output-format", "stream-json"]
+binary = "auto"
+args = ["--print", "--permission-mode", "acceptEdits", "--verbose", "--output-format", "stream-json"]
 stdin_prompt = true
-run_commands = true
+run_commands = false
 five_hour_capacity = 80
 weekly_capacity = 300
 turn_weight = 1
@@ -79,19 +78,9 @@ second_weight = 0.01
 #
 # [routing] worker_delegation (default true) lets delegated runs delegate again,
 # up to max_depth layers (default 3): a layer-1 CLI routes to a different CLI,
-# which routes only to the local model (opencode), which routes nowhere. Claude
+# which routes only to the local Ollama model, which routes nowhere. Claude
 # gets Santaro's MCP tools; Codex and agy use `santaro-router delegate`.
 # claim_lease_seconds (default 90) is how long a file claim outlives a crashed run.
 
-# Optional: a local model through opencode, e.g. qwen3.5:4b served by Ollama
-# and set up as an "ollama" opencode provider with reasoningEffort "none" (thinking
-# makes small models far slower) and a 32k-context Ollama variant (the default
-# 4k context truncates opencode's system prompt). Picked only when asked
-# (preferred_model = "opencode") or when every cloud CLI is unavailable.
-# On Windows use opencode's native exe, not the npm .cmd shim.
-# [backends.opencode]
-# binary = '/Users/yourname/.npm-global/lib/node_modules/opencode-ai/bin/opencode'
-# args = ["run", "--format", "json", "--auto", "-m", "ollama/<model id>", "{prompt}"]
-# run_commands = true
-# five_hour_capacity = 100000
-# weekly_capacity = 1000000
+# Local edits use Ollama directly. No OpenCode config or model variant is needed.
+# "opencode" remains an alias unless you explicitly configure [backends.opencode].

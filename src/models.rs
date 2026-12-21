@@ -134,7 +134,7 @@ pub async fn discover(config: &Config) -> Inventory {
     inventory
 }
 
-async fn ollama(http: &reqwest::Client, endpoint: &str) -> Result<Vec<Model>> {
+pub(crate) async fn ollama(http: &reqwest::Client, endpoint: &str) -> Result<Vec<Model>> {
     let tags: Value = http
         .get(ollama_url(endpoint, "api/tags")?)
         .send()

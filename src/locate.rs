@@ -124,16 +124,25 @@ fn codex_store_resources(probe: &Probe) -> Vec<PathBuf> {
     let Some(program_files) = (probe.var)("ProgramFiles").filter(|value| !value.is_empty()) else {
         return Vec::new();
     };
-    let mut packages: Vec<(Vec<u64>, PathBuf)> = (probe.list_dir)(&PathBuf::from(program_files).join("WindowsApps"))
-        .into_iter()
-        .filter_map(|dir| {
-            // Windows paths are case-insensitive.
-            let name = dir.file_name()?.to_str()?.to_lowercase();
-            let version = name.strip_prefix("openai.codex_")?.split('_').next()?.to_owned();
-            let parts = version.split('.').map(str::parse).collect::<Result<Vec<u64>, _>>().ok()?;
-            Some((parts, dir.join("app").join("resources")))
-        })
-        .collect();
+    let mut packages: Vec<(Vec<u64>, PathBuf)> =
+        (probe.list_dir)(&PathBuf::from(program_files).join("WindowsApps"))
+            .into_iter()
+            .filter_map(|dir| {
+                // Windows paths are case-insensitive.
+                let name = dir.file_name()?.to_str()?.to_lowercase();
+                let version = name
+                    .strip_prefix("openai.codex_")?
+                    .split('_')
+                    .next()?
+                    .to_owned();
+                let parts = version
+                    .split('.')
+                    .map(str::parse)
+                    .collect::<Result<Vec<u64>, _>>()
+                    .ok()?;
+                Some((parts, dir.join("app").join("resources")))
+            })
+            .collect();
     packages.sort_by(|a, b| b.0.cmp(&a.0));
     packages.into_iter().map(|(_, dir)| dir).collect()
 }
@@ -191,7 +200,7 @@ pub fn locate(
     probe: &Probe,
 ) -> std::result::Result<PathBuf, String> {
     let mut refused = Vec::new();
-    if (probe.is_file)(&config.binary) {
+    if config.binary != Path::new("auto") && (probe.is_file)(&config.binary) {
         match missing_helpers(model, &config.binary, probe) {
             None => return Ok(config.binary.clone()),
             Some(reason) => refused.push(format!("{} ({reason})", config.binary.display())),
@@ -242,7 +251,11 @@ pub fn probe_command(binary: &Path, args: &[String], flags: &[String]) -> Option
             None => format!("`--help` exited {}", output.status),
         });
     }
-    let help = String::from_utf8_lossy(&output.stdout);
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let missing: Vec<&str> = flags
         .iter()
         .map(String::as_str)
@@ -263,12 +276,17 @@ pub fn resolve_all(
     let is_file = |path: &Path| path.is_file();
     let list_dir = |path: &Path| {
         std::fs::read_dir(path)
-            .map(|entries| entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|e| e.path()))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     config
         .models()
         .into_iter()
+        .filter(|model| *model != Backend::Ollama)
         .map(|model| {
             let backend = config.backend(model);
             let flags = required_flags(backend);
@@ -346,7 +364,10 @@ mod tests {
 
         /// Directories directly under `dir`, derived from the known files.
         fn list(&self, dir: &Path) -> Vec<PathBuf> {
-            let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/").to_lowercase());
+            let prefix = format!(
+                "{}/",
+                dir.to_string_lossy().replace('\\', "/").to_lowercase()
+            );
             let mut found: Vec<PathBuf> = self
                 .files
                 .iter()
@@ -542,7 +563,10 @@ mod tests {
         let world = World::new(
             &refs(&files),
             &[lone, old, new],
-            &[("USERPROFILE", "C:/u/grant"), ("ProgramFiles", "C:/Program Files")],
+            &[
+                ("USERPROFILE", "C:/u/grant"),
+                ("ProgramFiles", "C:/Program Files"),
+            ],
         );
         let found = world.locate("").unwrap();
         assert_eq!(

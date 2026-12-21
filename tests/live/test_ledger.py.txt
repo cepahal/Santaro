@@ -1,0 +1,31 @@
+from ledger import Ledger, parse_csv
+
+def test_parse_csv_skips_blank_and_comment_lines():
+    rows = parse_csv("date,account,amount\n2026-01-01,cash,10.50\n\n# note\n2026-01-02,bank,-3\n")
+    assert rows == [("2026-01-01", "cash", 1050), ("2026-01-02", "bank", -300)]
+
+def test_balance_per_account_in_cents():
+    l = Ledger(); l.load("date,account,amount\n2026-01-01,cash,10.50\n2026-01-03,cash,-0.25\n2026-01-02,bank,5\n")
+    assert l.balance("cash") == 1025 and l.balance("bank") == 500 and l.balance("none") == 0
+
+def test_balance_as_of_date_is_inclusive():
+    l = Ledger(); l.load("date,account,amount\n2026-01-01,cash,1\n2026-01-02,cash,2\n2026-01-03,cash,4\n")
+    assert l.balance("cash", as_of="2026-01-02") == 300
+
+def test_monthly_totals_sorted():
+    l = Ledger(); l.load("date,account,amount\n2026-02-05,cash,1\n2026-01-31,cash,2\n2026-02-01,bank,3\n")
+    assert l.monthly_totals() == [("2026-01", 200), ("2026-02", 400)]
+
+def test_bad_amount_names_line_number():
+    try:
+        parse_csv("date,account,amount\n2026-01-01,cash,abc\n")
+    except ValueError as e:
+        assert "line 2" in str(e)
+    else:
+        raise AssertionError("expected ValueError")
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")

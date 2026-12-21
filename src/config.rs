@@ -11,10 +11,18 @@ pub enum Backend {
     Claude,
     /// opencode running a local model (e.g. qwen3.5:4b through Ollama).
     Opencode,
+    /// Native file editing through the local Ollama HTTP API.
+    Ollama,
 }
 
 impl Backend {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Agy, Self::Claude, Self::Opencode];
+    pub const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Agy,
+        Self::Claude,
+        Self::Opencode,
+        Self::Ollama,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -22,6 +30,7 @@ impl Backend {
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Opencode => "opencode",
+            Self::Ollama => "ollama",
         }
     }
 
@@ -31,13 +40,15 @@ impl Backend {
 
     /// A local model: free to run, so never quota-gated or penalized.
     pub const fn is_local(self) -> bool {
-        matches!(self, Self::Opencode)
+        matches!(self, Self::Opencode | Self::Ollama)
     }
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    pub source: String,
     pub state_dir: Option<PathBuf>,
     #[serde(default)]
     pub extra_path: Vec<PathBuf>,
@@ -104,7 +115,7 @@ impl Default for LocalConfig {
             endpoint: None,
             model: "qwen3.5:4b".into(),
             timeout_ms: 120_000,
-            max_steps: 8,
+            max_steps: 14,
             command_timeout_seconds: 300,
             output_bytes: 65_536,
         }
@@ -124,6 +135,7 @@ pub struct Routing {
     pub output_bytes_per_stream: usize,
     /// Give delegated runs Santaro tools so they can hand subtasks to other backends.
     pub worker_delegation: bool,
+    pub codex_relay: bool,
     /// Delegation layers below the orchestrator, 1 to 3. With 3, a layer-1 CLI can route to
     /// another CLI, which can route to the local model (opencode), which routes nowhere.
     pub max_depth: u8,
@@ -143,6 +155,7 @@ impl Default for Routing {
             quota_backoff_seconds: 18_000,
             output_bytes_per_stream: 65_536,
             worker_delegation: true,
+            codex_relay: true,
             max_depth: 3,
             claim_lease_seconds: 90,
         }
@@ -163,8 +176,8 @@ impl Default for ClassifierConfig {
         Self {
             enabled: true,
             endpoint: "http://127.0.0.1:11434".into(),
-            model: "qwen3.5:2b".into(),
-            timeout_ms: 15000,
+            model: "qwen3.5:0.8b".into(),
+            timeout_ms: 60000,
         }
     }
 }
@@ -249,6 +262,26 @@ fn choose_path(
     }
 }
 
+pub fn custom_model(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("-santaro")
+}
+
+// The DB uses the same quota accounting interface for every backend. Native
+// Ollama has no process, accounts, or billable usage.
+static LOCAL_USAGE: std::sync::LazyLock<BackendConfig> =
+    std::sync::LazyLock::new(|| BackendConfig {
+        binary: PathBuf::new(),
+        args: vec![],
+        stdin_prompt: false,
+        run_commands: false,
+        five_hour_capacity: 1.0,
+        weekly_capacity: 1.0,
+        turn_weight: 0.0,
+        byte_weight: 0.0,
+        second_weight: 0.0,
+        accounts: vec![],
+    });
+
 impl BackendConfig {
     pub fn estimate(&self, bytes: u64, seconds: f64) -> f64 {
         self.turn_weight + self.byte_weight * bytes as f64 + self.second_weight * seconds
@@ -282,6 +315,13 @@ impl Config {
             ""
         };
         match Self::path() {
+            Ok(path)
+                if !path.exists()
+                    && source.is_empty()
+                    && env::var_os("LLM_ROUTER_CONFIG").is_none() =>
+            {
+                format!("built-in defaults (no {})", path.display())
+            }
             Ok(path) => format!("{}{source}", path.display()),
             Err(_) => "config path unknown".to_owned(),
         }
@@ -296,23 +336,62 @@ impl Config {
                 "LLM_ROUTER_CONFIG names a pre-Santaro config; using the Santaro config instead. Remove LLM_ROUTER_CONFIG from the MCP host's server entry."
             );
         }
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        let config: Self = toml::from_str(&content).context("parsing router config")?;
+        let content = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && env::var_os("SANTARO_CONFIG").is_none()
+                    && env::var_os("LLM_ROUTER_CONFIG").is_none() =>
+            {
+                tracing::info!("Using built-in Santaro defaults");
+                include_str!("../config.example.toml").to_string()
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading config {}", path.display()));
+            }
+        };
+        let mut config: Self = toml::from_str(&content)
+            .with_context(|| format!("parsing router config {}", path.display()))?;
+        if env::var_os("SANTARO_CONFIG").is_none()
+            && let Some(legacy) = Self::ignored_legacy_path()
+            && legacy.is_file()
+            && fs::canonicalize(&legacy)? != fs::canonicalize(&path)?
+            && fs::read_to_string(&legacy)? != content
+        {
+            anyhow::bail!(
+                "Conflicting configs {} and {}. Remove LLM_ROUTER_CONFIG or set SANTARO_CONFIG explicitly.",
+                path.display(),
+                legacy.display()
+            );
+        }
+        if config
+            .backends
+            .opencode
+            .as_ref()
+            .is_some_and(|b| b.args.iter().any(|a| custom_model(a)))
+        {
+            tracing::warn!(
+                "Ignoring custom Santaro model in [backends.opencode]. Using native Ollama."
+            );
+            config.backends.opencode = None;
+        }
+        ensure!(
+            !custom_model(&config.classifier.model) && !custom_model(&config.local.model),
+            "Replace custom Santaro models with qwen3.5:0.8b and qwen3.5:4b in {}",
+            path.display()
+        );
+        config.source = Self::path_hint();
         config.validate()?;
         Ok(config)
     }
 
     pub fn backend(&self, model: Backend) -> &BackendConfig {
         match model {
+            Backend::Ollama => &LOCAL_USAGE,
             Backend::Codex => &self.backends.codex,
             Backend::Agy => &self.backends.agy,
             Backend::Claude => &self.backends.claude,
-            Backend::Opencode => self
-                .backends
-                .opencode
-                .as_ref()
-                .unwrap_or(&self.backends.claude),
+            Backend::Opencode => self.backends.opencode.as_ref().unwrap_or(&LOCAL_USAGE),
         }
     }
 
@@ -320,7 +399,11 @@ impl Config {
     pub fn models(&self) -> Vec<Backend> {
         Backend::ALL
             .into_iter()
-            .filter(|model| *model != Backend::Opencode || self.backends.opencode.is_some())
+            .filter(|model| match model {
+                Backend::Opencode => self.backends.opencode.is_some(),
+                Backend::Ollama => self.local.enabled,
+                _ => true,
+            })
             .collect()
     }
 
@@ -421,17 +504,21 @@ impl Config {
         self.child_path()?;
         for model in self.models() {
             let backend = self.backend(model);
+            if model == Backend::Ollama {
+                continue;
+            }
             let name = model.name();
             ensure!(
-                backend.binary.is_absolute(),
-                "{name} binary path must be absolute"
+                backend.binary.is_absolute() || backend.binary == std::path::Path::new("auto"),
+                "{name} binary path must be absolute or auto"
             );
             #[cfg(windows)]
             ensure!(
-                backend
-                    .binary
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
+                backend.binary == std::path::Path::new("auto")
+                    || backend
+                        .binary
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
                 "{name} binary must be a native .exe on Windows"
             );
             ensure!(

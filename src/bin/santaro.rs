@@ -1,12 +1,7 @@
 //! `santaro`: the launcher MCP hosts run. It keeps the host's stdio connection open and runs
 //! `santaro-router` behind it, swapping in a new build as soon as one lands.
 //!
-//! Why: the host (Claude Desktop, Claude Code, Codex) starts its MCP servers once and keeps them
-//! for the whole session, and Windows locks a running exe, so every Santaro change used to mean
-//! closing every host and building into a side directory. Now:
-//!
-//! - The router runs from a copy in `<temp>/santaro-run/`, so nothing locks
-//!   `target/release/santaro-router.exe` and a plain `cargo build --release` just works.
+//! The worker runs directly from the installation directory. Stop the host before updating locked Windows files.
 //! - The launcher watches that exe. When a new build has settled it starts the new router,
 //!   replays the host's `initialize` handshake to it, and sends new requests there.
 //! - Requests already running on the old router finish there (a long route_task is not cut
@@ -18,9 +13,6 @@
 //! once; a second crash in a row ends the launcher with the error.
 //!
 //! The launcher itself changes rarely. Rebuilding it still needs a host restart.
-
-#[path = "../unlock.rs"]
-mod unlock;
 
 use serde_json::{Value, json};
 use std::{
@@ -62,30 +54,6 @@ fn worker_path(me: &Path) -> anyhow::Result<PathBuf> {
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
-}
-
-/// Copies the build to a private file so the original stays free for cargo to overwrite.
-fn snapshot(worker: &Path, generation: u64) -> anyhow::Result<PathBuf> {
-    let dir = env::temp_dir().join("santaro-run");
-    fs::create_dir_all(&dir)?;
-    // Old copies whose routers have exited can be deleted; running ones are locked and stay.
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let copy = dir.join(format!(
-        "santaro-router-{}-{generation}{ext}",
-        std::process::id()
-    ));
-    fs::copy(worker, &copy)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(copy)
 }
 
 /// Where a message goes back to the host from, and which router owns an id.
@@ -146,18 +114,15 @@ fn spawn(
     generation: u64,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<Worker> {
-    let copy = snapshot(worker, generation)?;
-    let mut child = Command::new(&copy)
+    let mut child = Command::new(worker)
         .args(env::args_os().skip(1))
-        // Nested routers (agy/claude workers) launch this launcher, not the private copy.
         .env("SANTARO_LAUNCHER", launcher)
-        .env("SANTARO_NO_REBUILD", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| anyhow::anyhow!("could not start {}: {error}", copy.display()))?;
+        .map_err(|error| anyhow::anyhow!("could not start {}: {error}", worker.display()))?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     tokio::spawn(async move {
@@ -257,21 +222,12 @@ async fn retire_idle(state: &Arc<Mutex<State>>) {
     }
 }
 
-/// This launcher's own path, before `unlock_self` moved the running image aside.
+/// This launcher's own path.
 static LAUNCHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Free our own path so `cargo build` can rebuild the launcher while it runs.
-    let me = match unlock::unlock_self() {
-        Ok(me) => me,
-        Err(error) => {
-            log(&format!(
-                "could not move the running launcher aside ({error}); `cargo build` cannot replace santaro.exe until it exits"
-            ));
-            env::current_exe()?
-        }
-    };
+    let me = env::current_exe()?;
     let _ = LAUNCHER.set(me.clone());
     let worker = worker_path(&me)?;
     anyhow::ensure!(

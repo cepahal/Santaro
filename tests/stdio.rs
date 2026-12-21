@@ -33,7 +33,12 @@ impl Session {
         };
         let mut command = Command::new(env!("CARGO_BIN_EXE_santaro-router"));
         // Serve directly: the launcher has its own test.
-        command.env("SANTARO_NO_LAUNCHER", "1");
+        command
+            .env("SANTARO_NO_LAUNCHER", "1")
+            .envs(sealed_env(config.parent().unwrap()))
+            .env_remove("LLM_ROUTER_CONFIG")
+            .env_remove("SANTARO_WORKER_TASK")
+            .env_remove("SANTARO_DEPTH");
         command.env("BATON_PORT", closed.to_string()).env(
             "SANTARO_URL_OPENER",
             format!("record:{}", config.with_file_name("opened.log").display()),
@@ -118,7 +123,15 @@ impl Session {
             response.get("structuredContent").is_some(),
             "{name}: {response}"
         );
-        Ok(response["structuredContent"].clone())
+        let body = &response["structuredContent"];
+        if let Some(status) = body["status"].as_str() {
+            assert_eq!(
+                response["isError"],
+                !matches!(status, "completed" | "accepted" | "running" | "queued"),
+                "{name}: {response}"
+            );
+        }
+        Ok(body.clone())
     }
 }
 
@@ -242,7 +255,7 @@ fn config(dir: &Path, fixtures: [Fixture; 3], timeout_seconds: u64) -> Result<st
     let path = dir.join("config.toml");
     let quoted_dir = toml::Value::String(dir.join("state").to_string_lossy().into_owned());
     let mut config = format!(
-        "state_dir = {quoted_dir}\n[classifier]\nenabled = false\n[routing]\nworker_delegation = false\ncheckpoint_seconds = 1\ntimeout_seconds = {timeout_seconds}\n",
+        "state_dir = {quoted_dir}\n[local]\nenabled = false\n[classifier]\nenabled = false\n[routing]\nworker_delegation = false\ncheckpoint_seconds = 1\ntimeout_seconds = {timeout_seconds}\n",
     );
     for (model, fixture) in ["codex", "agy", "claude"].into_iter().zip(fixtures) {
         let (binary, args) = command(fixture);
@@ -264,8 +277,29 @@ fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
         path.push(';');
         path.push_str(&Path::new(&root).join("System32").to_string_lossy());
     }
+    let mut paths = std::env::split_paths(&path).collect::<Vec<_>>();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        paths.push(Path::new(&root).join("System32/WindowsPowerShell/v1.0"));
+    }
+    // Keep git for the worktree suite without exposing installed cloud backends.
+    if let Some(parent) = std::env::var_os("PATH") {
+        let git = if cfg!(windows) { "git.exe" } else { "git" };
+        paths.extend(std::env::split_paths(&parent).find(|dir| {
+            dir.join(git).is_file()
+                && !["codex", "claude", "agy"].iter().any(|n| {
+                    ["", ".exe", ".cmd", ".bat", ".com"]
+                        .iter()
+                        .any(|ext| dir.join(format!("{n}{ext}")).is_file())
+                })
+        }));
+    }
+    let path = std::env::join_paths(paths)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     vec![
         ("PATH", path),
+        ("ProgramFiles", dir.to_string_lossy().into_owned()),
         ("USERPROFILE", dir.to_string_lossy().into_owned()),
         ("HOME", dir.to_string_lossy().into_owned()),
         (
@@ -306,7 +340,7 @@ fn config_missing(dir: &Path, gone: &[&str]) -> Result<std::path::PathBuf> {
 
 fn args(dir: &Path) -> Value {
     json!({
-        "prompt": "Implement a feature",
+        "prompt": "Review a feature", "read_only": true,
         "working_dir": dir,
         "preferred_model": "codex",
     })
@@ -508,7 +542,7 @@ fn stays_incomplete_with_reasons_when_no_backend_finishes() -> Result<()> {
     for part in [
         "codex: tests could not run",
         "agy: PERMISSION_DENIED",
-        "preferred_model=\"opencode\"",
+        "preferred_model=\"ollama\"",
     ] {
         assert!(reason.contains(part), "{reason}");
     }
@@ -627,7 +661,7 @@ fn balances_general_work_by_the_busier_window() -> Result<()> {
     let result = session.tool(
         "route_task",
         json!({
-            "prompt": "Summarize this folder", "working_dir": dir.path(),
+            "prompt": "Summarize this folder", "read_only": true, "working_dir": dir.path(),
         }),
     )?;
     assert_eq!(result["category"], "general");
@@ -654,6 +688,7 @@ fn streams_progress_and_stops_after_timeout() -> Result<()> {
         }),
     )?;
     let result = &response["structuredContent"];
+    assert_eq!(response["isError"], true);
     // A timeout is a hard stop: no failover, so agy's weekly gate is never reached.
     assert_eq!(result["status"], "timed_out", "{result}");
     assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
@@ -788,6 +823,7 @@ fn run_local_runs_commands_refuses_destructive_ones_and_records_the_run() -> Res
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
     // No model is listening: the runner must still run the commands and report them.
     let mut text = std::fs::read_to_string(&config)?;
+    text = text.replace("[local]\nenabled = false\n", "");
     text.push_str("[local]\nendpoint = \"http://127.0.0.1:9\"\ntimeout_ms = 500\n");
     std::fs::write(&config, text)?;
     let mut session = Session::start(&config)?;
@@ -841,6 +877,7 @@ fn queues_overlapping_work_waits_without_polling_and_cancels() -> Result<()> {
     let start = |session: &mut Session, files: Value| -> Result<String> {
         let mut request = args(dir.path());
         request["async_mode"] = true.into();
+        request["read_only"] = false.into();
         request["files"] = files;
         let response = session.tool("route_task", request)?;
         assert_eq!(response["status"], "accepted", "{response}");
@@ -904,6 +941,7 @@ fn overlapping_writers_in_a_git_repo_run_together_in_a_worktree() -> Result<()> 
     let start = |session: &mut Session| -> Result<String> {
         let mut request = args(&repo);
         request["async_mode"] = true.into();
+        request["read_only"] = false.into();
         request["files"] = json!(["src/app.ts"]);
         let response = session.tool("route_task", request)?;
         assert_eq!(response["status"], "accepted", "{response}");
@@ -1019,7 +1057,7 @@ fn force_override_runs_the_preferred_backend_past_its_own_five_hour_limit() -> R
             json!({"model": model, "five_hour_pct": 100}),
         )?;
     }
-    let task = json!({"prompt": "Implement a feature", "working_dir": dir.path()});
+    let task = json!({"prompt": "Review a feature", "read_only": true, "working_dir": dir.path()});
     let blocked = session.tool("route_task", task.clone())?;
     assert_eq!(blocked["status"], "unavailable", "{blocked}");
     let reason = blocked["reason"].as_str().unwrap_or_default();
@@ -1277,7 +1315,212 @@ fn an_agy_failure_returns_to_the_orchestrator_with_rerouting_instructions() -> R
     assert_eq!(attempts.len(), 1, "no other cloud CLI is tried: {result}");
     assert_eq!(attempts[0]["model"], "agy");
     let reason = result["reason"].as_str().unwrap();
-    assert!(reason.contains("preferred_model=\"opencode\""), "{reason}");
+    assert!(reason.contains("preferred_model=\"ollama\""), "{reason}");
     assert!(reason.contains("preferred_model=\"claude\""), "{reason}");
+    Ok(())
+}
+
+fn isolated_delegate(dir: &Path, config: &Path) -> Result<Command> {
+    let prompt = dir.join("request.txt");
+    std::fs::write(&prompt, "Update the source")?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_santaro-router"));
+    command
+        .envs(sealed_env(dir))
+        .env("SANTARO_CONFIG", config)
+        .env("CODEX_HOME", dir)
+        .env("AGENTLINK_HOME", dir)
+        .env_remove("SANTARO_RELAY_URL")
+        .env_remove("SANTARO_PARENT_BACKEND")
+        .env_remove("LLM_ROUTER_CONFIG")
+        .arg("delegate")
+        .arg("--dir")
+        .arg(dir)
+        .arg("--prompt-file")
+        .arg(prompt);
+    Ok(command)
+}
+
+#[test]
+fn delegate_keeps_the_digest_and_reports_failure_to_the_shell() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Fail; 3], 10)?;
+    let result = isolated_delegate(dir.path(), &config)?
+        .args(["--model", "codex"])
+        .output()?;
+    assert!(!result.status.success());
+    let digest: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(digest["status"], "failed");
+    assert_eq!(digest["latest"]["model"], "codex");
+    let result = isolated_delegate(dir.path(), &config)?
+        .env("SANTARO_PARENT_BACKEND", "codex")
+        .env_remove("SANTARO_RELAY_CHILD")
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires the Santaro relay"));
+    Ok(())
+}
+
+#[test]
+fn completion_marker_does_not_prove_changes_or_passing_checks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::Success; 3], 10)?;
+    let mut session = Session::start(&config)?;
+    let mut request = args(dir.path());
+    request["read_only"] = false.into();
+    request["files"] = json!(["unmodified.txt"]);
+    request["no_failover"] = true.into();
+    let result = session.tool("route_task", request.clone())?;
+    assert_eq!(result["status"], "incomplete", "{result}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No content changed")
+    );
+    request["read_only"] = true.into();
+    request["verify"] = "exit 19".into();
+    let result = session.tool("route_task", request)?;
+    assert_eq!(result["status"], "incomplete", "{result}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Verification failed")
+    );
+    let response = session.call(
+        "tools/call",
+        json!({"name":"wait_for_tasks","arguments":{"task_ids":[result["task_id"]]}}),
+    )?;
+    assert_eq!(response["isError"], true);
+    Ok(())
+}
+
+// Each response closes the connection. Only the test endpoint receives requests.
+fn mock_ollama(replies: Vec<Value>) -> Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    thread::spawn(move || -> std::io::Result<()> {
+        use std::io::Read;
+        for reply in replies {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut input = BufReader::new(&mut stream);
+            let mut size = 0;
+            for line in input.by_ref().lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    size = n.parse().unwrap();
+                }
+            }
+            input.read_exact(&mut vec![0; size])?;
+            let body = reply.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        Ok(())
+    });
+    Ok(endpoint)
+}
+
+fn local_config(dir: &Path, url: &str) -> Result<std::path::PathBuf> {
+    let path = config(dir, [Fixture::Success; 3], 10)?;
+    let text = std::fs::read_to_string(&path)?.replace(
+        "[local]\nenabled = false",
+        &format!("[local]\nenabled = true\nendpoint = '{url}'\ntimeout_ms = 2500"),
+    );
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+#[test]
+fn stopped_ollama_and_missing_model_cannot_spill_to_the_cloud() -> Result<()> {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    for (url, reason, model) in [
+        (format!("http://{closed}"), "Start Ollama", "ollama"),
+        (
+            mock_ollama(vec![json!({"models":[]})])?,
+            "ollama pull qwen3.5:4b",
+            "opencode",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let config = local_config(dir.path(), &url)?;
+        let mut session = Session::start(&config)?;
+        let result = session.tool(
+            "route_task",
+            json!({"prompt":"Edit a file","preferred_model":model,"working_dir":dir.path()}),
+        )?;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(result["attempts"][0]["model"], "ollama");
+        assert!(
+            result["reason"].as_str().unwrap().contains(reason),
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_editing_uses_real_files_and_rejects_read_then_finish() -> Result<()> {
+    for write in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("example.txt");
+        std::fs::write(&file, "original")?;
+        let answer = |call: Value| json!({"message":{"content":call.to_string()}});
+        let mut replies = vec![
+            json!({"models":[{"name":"qwen3.5:4b"}]}),
+            json!({}),
+            answer(json!({"action":"read_file","path":"example.txt"})),
+        ];
+        if write {
+            replies.push(answer(json!({"action":"edit_file","path":"example.txt","search":"original","text":"updated"})));
+        }
+        replies.push(answer(json!({"action":"finish","text":"Done"})));
+        let config = local_config(dir.path(), &mock_ollama(replies)?)?;
+        let mut session = Session::start(&config)?;
+        let result=session.tool("run_local",json!({"goal":"Update example.txt","files":["example.txt"],"working_dir":dir.path(),"verify":"echo checked"}))?;
+        assert_eq!(
+            result["status"],
+            if write { "completed" } else { "incomplete" },
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(file)?,
+            if write { "updated" } else { "original" }
+        );
+        assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn current_config_ignores_bogus_legacy_and_rejects_conflicts() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".config/santaro");
+    std::fs::create_dir_all(&dir)?;
+    let path = config(&dir, [Fixture::Success; 3], 10)?;
+    let legacy = home.path().join("old.toml");
+    let mut command = isolated_delegate(home.path(), &path)?;
+    command
+        .env_remove("SANTARO_CONFIG")
+        .env("LLM_ROUTER_CONFIG", &legacy)
+        .arg("--read-only");
+    let result = command.output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::write(&legacy, "[stale]")?;
+    let result = command.output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Conflicting configs"));
     Ok(())
 }

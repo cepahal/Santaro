@@ -1098,8 +1098,16 @@ mod tests {
                 [id],
             )?;
         }
-        assert_eq!(db.running_attempts("opencode", "a")?, 1, "only c holds a slot");
-        assert_eq!(db.running_attempts("opencode", "c")?, 0, "a task never counts itself");
+        assert_eq!(
+            db.running_attempts("opencode", "a")?,
+            1,
+            "only c holds a slot"
+        );
+        assert_eq!(
+            db.running_attempts("opencode", "c")?,
+            0,
+            "a task never counts itself"
+        );
         Ok(())
     }
 
