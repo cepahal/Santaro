@@ -210,7 +210,7 @@ fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> Stri
         let exe = router_exe().display().to_string();
         let dir = working_dir.display();
         return format!(
-            "\n\nYou are delegation layer {} of {}. Hand self-contained subtasks (tests, boilerplate, a separate file) to the local model from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON. The local model is small: give it one concrete, well-specified piece of work with exact file names. {SHARED_RULES}",
+            "\n\nYou are delegation layer {} of {}. Hand self-contained subtasks (tests, boilerplate, a separate file) to the exact next-layer local model named in your task prompt. From your shell, write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> --model <ollama|opencode> --model-name <next-layer-model> [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON. The local model is small: give it one concrete, well-specified piece of work with exact file names. {SHARED_RULES}",
             worker.depth, worker.max_depth
         );
     }

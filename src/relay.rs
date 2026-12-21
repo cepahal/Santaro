@@ -6,6 +6,7 @@
 //! `santaro-router delegate` in the worker's shell sends the subtask here instead of routing it
 //! itself. The router then starts `delegate` again, unsandboxed, in the worker's own directory.
 
+use crate::config::Backend;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +30,10 @@ const MAX_REQUEST: usize = 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct Subtask {
     pub prompt: String,
+    #[serde(default)]
+    pub model: Option<Backend>,
+    #[serde(default)]
+    pub model_name: Option<String>,
     #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
@@ -171,6 +176,12 @@ impl Serving {
         }
         let subtask: Subtask =
             serde_json::from_slice(&body).context("the relay request is not a subtask")?;
+        if subtask.model.is_some_and(|model| !model.is_local()) {
+            bail!("the relay accepts only local models");
+        }
+        if subtask.model_name.is_some() && subtask.model.is_none() {
+            bail!("model_name needs a local model");
+        }
         if subtask.prompt.trim().is_empty() || subtask.prompt.contains('\0') {
             bail!("the subtask prompt is empty");
         }
@@ -211,7 +222,7 @@ impl Serving {
     }
 }
 
-/// The `delegate` command line for a relayed subtask: always the local model, in `dir`.
+/// The `delegate` command line for a relayed subtask: the selected local model, in `dir`.
 fn delegate_args(dir: &Path, prompt_file: &Path, subtask: &Subtask) -> Vec<String> {
     let mut args = vec![
         "delegate".to_string(),
@@ -220,8 +231,12 @@ fn delegate_args(dir: &Path, prompt_file: &Path, subtask: &Subtask) -> Vec<Strin
         "--prompt-file".into(),
         prompt_file.display().to_string(),
         "--model".into(),
-        "ollama".into(),
+        subtask.model.unwrap_or(Backend::Ollama).name().into(),
     ];
+    if let Some(model_name) = &subtask.model_name {
+        args.push("--model-name".into());
+        args.push(model_name.clone());
+    }
     for (flag, list) in [
         ("--files", &subtask.files),
         ("--reads", &subtask.reads),
@@ -338,9 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn relayed_subtasks_always_go_to_the_local_model_in_the_workers_directory() {
+    fn relayed_subtasks_use_the_selected_local_model_in_the_workers_directory() {
         let subtask = Subtask {
             prompt: "x".into(),
+            model: Some(Backend::Ollama),
+            model_name: Some("huihui_ai/qwen3.5-abliterated:4b".into()),
             files: vec!["a.py".into(), "b.py".into()],
             read_only: true,
             title: Some("tests".into()),
@@ -350,6 +367,10 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--dir /work"), "{joined}");
         assert!(joined.contains("--model ollama"), "{joined}");
+        assert!(
+            joined.contains("--model-name huihui_ai/qwen3.5-abliterated:4b"),
+            "{joined}"
+        );
         assert!(joined.contains("--files a.py,b.py"), "{joined}");
         assert!(joined.contains("--read-only"), "{joined}");
         assert!(joined.contains("--title tests"), "{joined}");

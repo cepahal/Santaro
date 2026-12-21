@@ -941,9 +941,19 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         !prompt.trim().is_empty() && !prompt.contains('\0'),
         "the prompt file is empty"
     );
+    anyhow::ensure!(
+        model_name.is_none() || model.is_some(),
+        "--model-name needs --model"
+    );
+    anyhow::ensure!(
+        std::env::var_os(relay::URL_VAR).is_none() || model.is_none_or(Backend::is_local),
+        "Codex relay accepts only local models"
+    );
     // Inside a sandboxed worker, the router that started it runs the subtask instead.
     let subtask = relay::Subtask {
         prompt,
+        model,
+        model_name,
         files,
         reads,
         intents,
@@ -960,6 +970,8 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
     }
     let relay::Subtask {
         prompt,
+        model,
+        model_name,
         files,
         reads,
         intents,
@@ -970,10 +982,6 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         std::env::var("SANTARO_PARENT_BACKEND").as_deref() != Ok("codex")
             || std::env::var_os("SANTARO_RELAY_CHILD").is_some(),
         "Codex delegation requires the Santaro relay. Check routing.codex_relay and worker environment."
-    );
-    anyhow::ensure!(
-        model_name.is_none() || model.is_some(),
-        "--model-name needs --model"
     );
     let mut config = Config::load()?;
     if standalone {
