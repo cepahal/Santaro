@@ -1,5 +1,3 @@
-//! The `santaro` launcher swaps in new router builds without dropping the host's connection.
-
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -90,7 +88,6 @@ impl Host {
         }
     }
 
-    /// Waits for a notification matching `wanted`, keeping the others.
     fn wait_for(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
         if let Some(found) = self.notifications.iter().find(|n| wanted(n)) {
             return Ok(found.clone());
@@ -144,7 +141,6 @@ fn config(dir: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Simulate deployment by replacing a directory entry, never editing a running image.
 fn replace_build(worker: &Path, broken: bool) -> Result<()> {
     thread::sleep(Duration::from_millis(1100));
     let retired = worker.with_extension(if broken { "previous" } else { "initial" });
@@ -153,7 +149,6 @@ fn replace_build(worker: &Path, broken: bool) -> Result<()> {
         fs::write(worker, b"not a program")?;
     } else {
         fs::copy(env!("CARGO_BIN_EXE_santaro-router"), worker)?;
-        // CopyFile on Windows preserves the previous build's timestamp.
         fs::OpenOptions::new()
             .write(true)
             .open(worker)?
@@ -188,15 +183,12 @@ fn swaps_in_new_builds_and_keeps_serving_when_one_is_broken() -> Result<()> {
     host.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
     assert!(host.tool_names()?.contains(&"route_task".to_owned()));
 
-    // An update replaces the worker between requests.
     replace_build(&worker, false)?;
     host.wait_for("tools/list_changed", |n| {
         n["method"] == "notifications/tools/list_changed"
     })?;
-    // The new router got the replayed handshake and answers on the same connection.
     assert!(host.tool_names()?.contains(&"list_models".to_owned()));
 
-    // A build that cannot start is reported and the running router keeps serving.
     replace_build(&worker, true)?;
     let error = host.wait_for("an error log message", |n| {
         n["method"] == "notifications/message" && n["params"]["level"] == "error"
@@ -218,7 +210,6 @@ fn a_host_launching_the_router_directly_gets_the_launcher_and_reload_notificatio
         dir.path().join(format!("santaro{ext}")),
     )?;
     let config = config(dir.path())?;
-    // What a host config that names santaro-router does.
     let closed = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
@@ -264,10 +255,8 @@ fn a_host_launching_the_router_directly_gets_the_launcher_and_reload_notificatio
             "clientInfo": {"name": "launcher-test", "version": "1"},
         }),
     )?;
-    // Only the launcher adds listChanged.
     assert_eq!(init["capabilities"]["tools"]["listChanged"], true, "{init}");
     host.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    // The launcher also tracks replacements for direct router clients.
     replace_build(&router, false)?;
     host.wait_for("tools/list_changed", |n| {
         n["method"] == "notifications/tools/list_changed"

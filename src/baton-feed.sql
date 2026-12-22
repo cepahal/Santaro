@@ -29,7 +29,6 @@ CREATE TRIGGER IF NOT EXISTS baton_attempt_updated AFTER UPDATE OF status ON att
     VALUES (NEW.task_id, NEW.id, 'attempt', NEW.model, NEW.status, NEW.reason, NEW.exit_code);
 END;
 
--- Keep historical state and existing output tails on first upgrade.
 INSERT INTO baton_feed(task_id, attempt_id, kind, model, status, reason, exit_code, at)
 SELECT a.task_id, a.id, 'attempt', a.model, a.status, a.reason, a.exit_code, t.created
 FROM attempts a JOIN tasks t ON t.id = a.task_id;

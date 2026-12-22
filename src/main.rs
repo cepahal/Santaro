@@ -1,4 +1,5 @@
 mod accounts;
+mod agents;
 mod baton_app;
 mod bridge;
 mod claims;
@@ -8,11 +9,14 @@ mod db;
 mod digest;
 mod discovery;
 mod evidence;
+mod flow;
 mod hosts;
+mod keegan;
 mod local;
 mod locate;
 mod models;
 mod observed;
+mod plan;
 mod relay;
 mod router;
 mod runner;
@@ -53,7 +57,9 @@ struct Server {
 #[serde(deny_unknown_fields)]
 struct StatusRequest {
     task_id: String,
-    /// Include raw stdout/stderr tails. Large; only for debugging a digest that says too little.
+    #[schemars(
+        description = "Include raw stdout/stderr tails. Large; only for debugging a digest that says too little."
+    )]
     #[serde(default)]
     verbose: bool,
 }
@@ -67,12 +73,14 @@ struct CancelRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitRequest {
-    /// Tasks to watch (route_task or async run_local IDs).
+    #[schemars(description = "Tasks to watch (route_task or async run_local IDs).")]
     task_ids: Vec<String>,
-    /// Return only once every task has finished. Default: return when any one finishes.
+    #[schemars(
+        description = "Return only once every task has finished. Default: return when any one finishes."
+    )]
     #[serde(default)]
     all: bool,
-    /// Longest wait in seconds, 10 to 540. Default 300.
+    #[schemars(description = "Longest wait in seconds, 10 to 540. Default 300.")]
     timeout_seconds: Option<u64>,
 }
 
@@ -81,25 +89,29 @@ const LIVE: [&str; 2] = ["running", "queued"];
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ClaimsRequest {
-    /// How many recent claim events to include, 0 to 200. Default 30.
+    #[schemars(description = "How many recent claim events to include, 0 to 200. Default 30.")]
     events: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum IntegrateMode {
-    /// Try the saved patch again; it merges only if it now applies cleanly.
+    #[schemars(
+        description = "Try the saved patch again; it merges only if it now applies cleanly."
+    )]
     Retry,
-    /// Merge it with git's three-way merge, leaving conflict markers to resolve by hand.
+    #[schemars(
+        description = "Merge it with git's three-way merge, leaving conflict markers to resolve by hand."
+    )]
     ThreeWay,
-    /// Drop the run's changes and its worktree.
+    #[schemars(description = "Drop the run's changes and its worktree.")]
     Discard,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct IntegrateRequest {
-    /// A task whose status is `conflict`.
+    #[schemars(description = "A task whose status is `conflict`.")]
     task_id: String,
     mode: IntegrateMode,
 }
@@ -114,11 +126,13 @@ struct ToggleRequest {
 #[serde(deny_unknown_fields)]
 struct CalibrationRequest {
     model: Backend,
-    /// Observed percentage currently used, from 0 to 100.
+    #[schemars(description = "Observed percentage currently used, from 0 to 100.")]
     five_hour_pct: Option<f64>,
-    /// Observed percentage currently used, from 0 to 100.
+    #[schemars(description = "Observed percentage currently used, from 0 to 100.")]
     weekly_pct: Option<f64>,
-    /// Clear the named window (or both) before applying supplied percentages.
+    #[schemars(
+        description = "Clear the named window (or both) before applying supplied percentages."
+    )]
     reset_window: Option<ResetWindow>,
 }
 
@@ -220,6 +234,11 @@ impl Server {
         if request.goal.trim().is_empty() || request.goal.contains('\0') {
             return Err(invalid("goal must be nonempty and contain no NUL"));
         }
+        if self.router.restricted && request.files.is_empty() {
+            return Err(invalid(
+                "This worker may not run commands; list them for the orchestrator instead",
+            ));
+        }
         if !request.working_dir.is_absolute() || !request.working_dir.is_dir() {
             return Err(invalid(
                 "working_dir must be an absolute path to an existing directory",
@@ -264,7 +283,6 @@ impl Server {
         }
         let baton = request.baton.get_or_insert_with(Default::default);
         self.check_baton(baton)?;
-        // A check run right after delegated work links to the runs it verifies.
         if baton.depends_on.is_empty()
             && let Some(orchestrator) = baton.orchestrator_id.clone()
         {
@@ -331,7 +349,7 @@ impl Server {
         {
             backends.insert(
                 backend.name().into(),
-                match self.router.binary(backend) {
+                match self.router.rescan(backend) {
                     Ok(path) => json!({"binary":path}),
                     Err(reason) => json!({"error":reason}),
                 },
@@ -372,7 +390,6 @@ impl Server {
         let limit = Duration::from_secs(request.timeout_seconds.unwrap_or(300).clamp(10, 540));
         let started = std::time::Instant::now();
         let stall = Duration::from_secs(240);
-        // Per task: error count and output size when last seen, and when output last grew.
         let mut seen: std::collections::HashMap<String, (usize, u64, std::time::Instant)> =
             Default::default();
         let mut alerts = Vec::new();
@@ -492,7 +509,6 @@ impl Server {
             }
             "cancelled"
         } else {
-            // No live process here owns it: an earlier orchestrator turn's router exited.
             self.router
                 .db
                 .abandon(
@@ -589,9 +605,7 @@ impl Server {
 }
 
 impl Server {
-    /// Fills in and checks the Baton labels shared by route_task and run_local.
     fn check_baton(&self, graph: &mut router::BatonContext) -> Result<(), ErrorData> {
-        // A worker's subtasks hang under the worker run on the canvas.
         if let Ok(worker) = std::env::var("SANTARO_WORKER_TASK")
             && graph.depends_on.is_empty()
         {
@@ -737,7 +751,6 @@ impl ServerHandler for Server {
     }
 }
 
-/// integrate_task: settles a conflict from its saved patch and worktree.
 fn integrate(router: &Router, id: &str, mode: IntegrateMode) -> anyhow::Result<serde_json::Value> {
     let Some(task) = router.db.status(id)? else {
         return Ok(json!({ "status": "not_found", "task_id": id }));
@@ -835,8 +848,6 @@ fn runner(router: &Router) -> local::Local<'_> {
     }
 }
 
-/// A tool result. A version mismatch rides along on every one, so the model calling Santaro
-/// sees it with the result instead of in a log nobody reads.
 fn value<T: Serialize>(value: T) -> Result<CallToolResult, ErrorData> {
     let mut value = serde_json::to_value(value).map_err(internal)?;
     if let Some(warning) = version::warning()
@@ -864,7 +875,6 @@ fn invalid(message: &'static str) -> ErrorData {
     ErrorData::invalid_params(message, None)
 }
 
-/// A tool failure with its message, so the caller sees what broke and how to fix it.
 fn internal(error: impl std::fmt::Display) -> ErrorData {
     let mut message = format!("{error:#}");
     if let Some(warning) = version::warning() {
@@ -875,8 +885,6 @@ fn internal(error: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(message, None)
 }
 
-/// `santaro-router delegate`: route one task from a shell and print its digest. agy (no per-run
-/// MCP config) and Codex (`codex exec` cancels MCP tool calls) delegate through this.
 async fn delegate(args: &[String]) -> anyhow::Result<()> {
     let mut dir = None;
     let mut prompt_file = None;
@@ -949,7 +957,9 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
         std::env::var_os(relay::URL_VAR).is_none() || model.is_none_or(Backend::is_local),
         "Codex relay accepts only local models"
     );
-    // Inside a sandboxed worker, the router that started it runs the subtask instead.
+    let relayed = std::env::var_os(relay::URL_VAR).is_some()
+        || std::env::var_os("SANTARO_RELAY_CHILD").is_some();
+    let model = model.or_else(|| relayed.then(relayed_target));
     let subtask = relay::Subtask {
         prompt,
         model,
@@ -1039,6 +1049,40 @@ async fn delegate(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn relayed_target() -> Backend {
+    let depth = std::env::var("SANTARO_DEPTH")
+        .ok()
+        .and_then(|depth| depth.parse::<u8>().ok())
+        .unwrap_or(1);
+    flow::Chain::from_env()
+        .ok()
+        .flatten()
+        .and_then(|chain| {
+            chain
+                .target(depth, Backend::Codex)
+                .map(|layer| layer.backend)
+        })
+        .unwrap_or(Backend::Ollama)
+}
+
+async fn plan_delegation(args: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(args.is_empty(), "usage: santaro-router plan < request.json");
+    let text = std::io::read_to_string(std::io::stdin())?;
+    let request: plan::Request =
+        serde_json::from_str(&text).map_err(|error| anyhow::anyhow!("plan request: {error}"))?;
+    let router = Router::new(Config::load()?)?;
+    let chosen = plan::make(&router, request).await?;
+    println!("{}", serde_json::to_string(&chosen)?);
+    Ok(())
+}
+
+async fn list_agents(args: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(args.is_empty(), "usage: santaro-router models");
+    let listing = agents::list(&Config::load()?).await?;
+    println!("{}", serde_json::to_string(&listing)?);
+    Ok(())
+}
+
 fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -1046,7 +1090,6 @@ fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// `santaro install-hosts [--dry-run]`: Baton instructions and the MCP entry for each host.
 fn install_hosts(args: &[String]) -> anyhow::Result<()> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if let Some(other) = args.iter().find(|a| *a != "--dry-run") {
@@ -1075,10 +1118,6 @@ fn install_hosts(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A host that still launches `santaro-router` directly gets the `santaro` launcher anyway, so
-/// every host reloads new builds in place without editing its config. Returns the launcher's
-/// exit code, or `None` to serve directly: when this already is a launcher's router, when
-/// `SANTARO_NO_LAUNCHER` is set, or when no launcher was built next to this router.
 fn hand_off_to_launcher() -> Option<i32> {
     if std::env::var_os("SANTARO_LAUNCHER").is_some()
         || std::env::var_os("SANTARO_NO_LAUNCHER").is_some()
@@ -1119,6 +1158,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("delegate") {
         return delegate(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("plan") {
+        return plan_delegation(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("models") {
+        return list_agents(&args[1..]).await;
     }
     if let Some(code) = hand_off_to_launcher() {
         std::process::exit(code);

@@ -40,8 +40,6 @@ struct BatonDaemon {
 }
 
 impl BatonDaemon {
-    /// How to start Baton: `BATON_DAEMON_ENTRY` (+ `BATON_NODE`) when set, else the launch
-    /// command Baton registered in the agentlink registry.
     fn load(
         port: u16,
         registered: Option<&crate::discovery::Service>,
@@ -97,7 +95,7 @@ impl BatonDaemon {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             #[cfg(windows)]
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            command.creation_flags(0x08000000);
             *child = Some(command.spawn().map_err(|error| {
                 tracing::warn!(%error, "Baton daemon did not start");
                 ErrorData::internal_error(
@@ -175,8 +173,6 @@ impl Baton {
         })
     }
 
-    /// Opens Baton's sidebar for hosts that cannot render the MCP App: starts the daemon if
-    /// needed, then launches Baton's desktop window or the OS URL opener. Returns what happened.
     pub async fn open_outside_app(&self) -> Result<String, String> {
         let os = crate::hosts::Os::current();
         if let Some(daemon) = &self.daemon {
@@ -194,8 +190,6 @@ impl Baton {
             ));
         }
         let url = format!("{}/?sidebar", self.origin);
-        // Test hook: `SANTARO_URL_OPENER=record:<file>` appends the URL to a file instead of
-        // launching anything, so tests never open a real window or browser.
         if let Some(file) = env::var("SANTARO_URL_OPENER")
             .ok()
             .and_then(|v| v.strip_prefix("record:").map(PathBuf::from))
@@ -318,7 +312,6 @@ fn metadata(ui: Value) -> MetaObject {
 }
 
 fn result(data: Value) -> CallToolResult {
-    // Keep the live payload in structuredContent and avoid duplicating it as text.
     let mut result = CallToolResult::success(vec![ContentBlock::text("Baton response")]);
     result.structured_content = Some(data);
     result
@@ -341,7 +334,9 @@ enum SessionAction {
     LocalDomain,
     RemoveSession,
     AgentSelection,
-    /// A whitelisted local daemon route (Files map, shared compute, vault).
+    #[schemars(
+        description = "A whitelisted local daemon route (Files map, shared compute, vault)."
+    )]
     Local,
 }
 
@@ -432,7 +427,6 @@ impl Server {
         let mut result = CallToolResult::success(vec![ContentBlock::text(
             "Opened Baton. Session contents and handoffs are shown in the app.",
         )]);
-        // The launcher is model-visible. Keep personal logs in UI-only metadata.
         result.meta = Some(MetaObject(
             [
                 ("ui".to_owned(), json!({ "resourceUri": URI })),

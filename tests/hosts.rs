@@ -1,4 +1,3 @@
-//! Host integration: MCP Apps detection, URL openers and `install-hosts`.
 #[path = "../src/hosts.rs"]
 mod hosts;
 
@@ -23,7 +22,6 @@ fn detects_mcp_apps_in_extensions_and_experimental() {
     assert!(!supports_apps(
         &json!({ "extensions": { "other/ext": {} } })
     ));
-    // Lists other content types only: no MCP App support.
     assert!(!supports_apps(&json!({
         "extensions": { "io.modelcontextprotocol/ui": { "mimeTypes": ["text/plain"] } }
     })));
@@ -35,7 +33,6 @@ fn builds_openers_per_os() {
     let windows = opener(Os::Windows, url).unwrap();
     assert_eq!(windows.program, "cmd");
     assert_eq!(windows.args, ["/c", "start", "\"\"", url]);
-    // cmd metacharacters are caret-escaped so the URL stays one argument.
     let tricky = opener(Os::Windows, "http://h/?a=1&b=2|3").unwrap();
     assert_eq!(tricky.args[3], "http://h/?a=1^&b=2^|3");
     let mac = opener(Os::Mac, url).unwrap();
@@ -153,7 +150,6 @@ fn installs_idempotently_without_overwriting_user_entries() {
     let rule = fs::read_to_string(root.join(".cursor/rules/build-with-baton.mdc")).unwrap();
     assert!(rule.contains("alwaysApply: false"));
 
-    // Claude Code's live state file is never rewritten, even with no `claude` CLI around.
     assert_eq!(
         fs::read_to_string(root.join(".claude.json")).unwrap(),
         r#"{"zeta":1,"mcpServers":{"mine":{"command":"x"}}}"#
@@ -176,7 +172,6 @@ fn installs_idempotently_without_overwriting_user_entries() {
             && agents.contains("santaro:build-with-baton:start")
     );
 
-    // Existing files were backed up before being changed.
     let all = files(root);
     assert!(
         !all.iter()
@@ -189,7 +184,6 @@ fn installs_idempotently_without_overwriting_user_entries() {
         "{all:?}"
     );
 
-    // A second run changes nothing and makes no new backups.
     let before: Vec<_> = all
         .iter()
         .map(|f| (f.clone(), fs::read(root.join(f)).unwrap()))
@@ -234,7 +228,6 @@ fn cli_install_hosts_uses_the_home_environment_only() {
             .env("USERPROFILE", home.path())
             .env("HOME", home.path())
             .env("APPDATA", home.path().join("AppData/Roaming"))
-            // No real `claude` CLI on PATH: it would touch its own state.
             .env("PATH", "")
             .output()
             .unwrap();
@@ -273,7 +266,6 @@ fn codex_skill_has_single_line_name_and_description() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0], "name: build-with-baton");
     let description = lines[1].strip_prefix("description: ").unwrap();
-    // A quoted YAML scalar (the text contains `: `), well under Codex's length limits.
     let parsed: String = serde_json::from_str(description).unwrap();
     assert!(parsed.contains("with Baton") && parsed.len() <= 500);
     assert!(home.path().join(".codex/AGENTS.md").is_file());
@@ -321,7 +313,6 @@ fn claude_code_is_registered_through_the_cli_only_when_missing() {
     assert!(calls.contains("mcp add --scope user santaro --"), "{calls}");
     assert!(calls.contains("santaro-router"), "{calls}");
 
-    // Already registered: only the lookup runs.
     let second = install_hosts(&e);
     let code = second
         .iter()
@@ -331,7 +322,6 @@ fn claude_code_is_registered_through_the_cli_only_when_missing() {
     let calls = fs::read_to_string(bin.path().join("calls.log")).unwrap();
     assert_eq!(calls.matches("mcp add").count(), 1, "{calls}");
 
-    // The state file was never touched or backed up.
     assert_eq!(
         fs::read_to_string(home.path().join(".claude.json")).unwrap(),
         state
@@ -404,7 +394,6 @@ fn codex_toml_edit_keeps_comments_and_layout() {
     fs::write(home.path().join(".codex/config.toml"), original).unwrap();
     install_hosts(&env(home.path(), false));
     let after = fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
-    // Every original line survives, in order; the new table is simply added.
     let mut rest = after.as_str();
     for line in original.lines().filter(|l| !l.is_empty()) {
         let at = rest

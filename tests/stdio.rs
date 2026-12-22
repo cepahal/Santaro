@@ -24,21 +24,21 @@ impl Session {
         Self::start_with(config, json!({}), &[])
     }
 
-    /// Starts a session with the given client capabilities and extra environment.
     fn start_with(config: &Path, capabilities: Value, envs: &[(&str, String)]) -> Result<Self> {
-        // A port nothing listens on, so no test ever reaches a real Baton.
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             listener.local_addr()?.port()
         };
         let mut command = Command::new(env!("CARGO_BIN_EXE_santaro-router"));
-        // Serve directly: the launcher has its own test.
         command
             .env("SANTARO_NO_LAUNCHER", "1")
             .envs(sealed_env(config.parent().unwrap()))
             .env_remove("LLM_ROUTER_CONFIG")
             .env_remove("SANTARO_WORKER_TASK")
-            .env_remove("SANTARO_DEPTH");
+            .env_remove("SANTARO_DEPTH")
+            .env_remove("SANTARO_PARENT_BACKEND")
+            .env_remove("SANTARO_CHAIN")
+            .env_remove("SANTARO_RECEIPT");
         command.env("BATON_PORT", closed.to_string()).env(
             "SANTARO_URL_OPENER",
             format!("record:{}", config.with_file_name("opened.log").display()),
@@ -48,9 +48,7 @@ impl Session {
         }
         let mut child = command
             .env("SANTARO_CONFIG", config)
-            // Keep this machine's Codex rate-limit readings out of the tests.
             .env("CODEX_HOME", config.parent().unwrap_or(config))
-            // Keep the test router out of this machine's agentlink registry and Baton.
             .env("AGENTLINK_HOME", config.parent().unwrap_or(config))
             .env("BATON_AUTOSTART", "0")
             .stdin(Stdio::piped())
@@ -148,19 +146,13 @@ enum Fixture {
     Quota,
     Long,
     Success,
-    /// Exits 0 and reports unfinished work.
     Incomplete,
-    /// Exits 0 with an empty answer and a denied action, as headless agy does.
     Denied,
-    /// Succeeds after quoting quota messages from a file it read.
     QuotaText,
-    /// Fails after quoting quota messages from a file it read.
     QuotaTextFail,
-    /// Succeeds, but leaves a grandchild running that holds its output open.
     Orphan,
 }
 
-/// One final answer in each backend's event format.
 fn answer(text: &str) -> Vec<Value> {
     vec![
         json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}}),
@@ -169,7 +161,6 @@ fn answer(text: &str) -> Vec<Value> {
     ]
 }
 
-/// Quota wording in the places a CLI echoes files and its own prose.
 fn quoted_quota() -> Vec<Value> {
     let text = "HTTP 429 rate limit exceeded, usage limit, quota exceeded, resource_exhausted";
     vec![
@@ -210,7 +201,6 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
             command.push_str(&format!("[Console]::WriteLine('{event}'); "));
         }
         if matches!(fixture, Fixture::Orphan) {
-            // Process.Start without redirection hands the sleeper this process's stdout/stderr.
             command.push_str("$s = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -Command Start-Sleep 40'; $s.UseShellExecute = $false; [void][System.Diagnostics.Process]::Start($s); ");
         }
         let code = i32::from(matches!(fixture, Fixture::QuotaTextFail));
@@ -269,8 +259,6 @@ fn config(dir: &Path, fixtures: [Fixture; 3], timeout_seconds: u64) -> Result<st
     Ok(path)
 }
 
-/// Points every lookup `locate` makes at `dir`, so a test never finds this machine's real CLIs.
-/// `System32` stays on `PATH` because Windows needs it; it holds no agent CLI.
 fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
     let mut path = dir.to_string_lossy().into_owned();
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -281,7 +269,6 @@ fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
     if let Some(root) = std::env::var_os("SystemRoot") {
         paths.push(Path::new(&root).join("System32/WindowsPowerShell/v1.0"));
     }
-    // Keep git for the worktree suite without exposing installed cloud backends.
     if let Some(parent) = std::env::var_os("PATH") {
         let git = if cfg!(windows) { "git.exe" } else { "git" };
         paths.extend(std::env::split_paths(&parent).find(|dir| {
@@ -299,7 +286,8 @@ fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
         .into_owned();
     vec![
         ("PATH", path),
-        ("ProgramFiles", dir.to_string_lossy().into_owned()),
+        ("SANTARO_CODEX_STORE_LOOKUP", "off".into()),
+        ("BATON_CODEX_BINARY", String::new()),
         ("USERPROFILE", dir.to_string_lossy().into_owned()),
         ("HOME", dir.to_string_lossy().into_owned()),
         (
@@ -313,7 +301,6 @@ fn sealed_env(dir: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// A config whose named backends point at an absolute path that does not exist.
 fn config_missing(dir: &Path, gone: &[&str]) -> Result<std::path::PathBuf> {
     let path = config(dir, [Fixture::Success; 3], 10)?;
     let text = std::fs::read_to_string(&path)?;
@@ -479,6 +466,76 @@ fn a_failed_backend_stops_the_task_instead_of_failing_over() -> Result<()> {
 }
 
 #[test]
+fn a_delegation_flow_limits_the_backend_and_records_each_delegation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Success, Fixture::Success, Fixture::Success],
+        10,
+    )?;
+    let receipt = dir.path().join("delegated.txt");
+    let mut session = Session::start_with(
+        &config,
+        json!({}),
+        &[
+            ("SANTARO_CHAIN", r#"[{"backend":"claude"}]"#.to_owned()),
+            ("SANTARO_RECEIPT", receipt.display().to_string()),
+        ],
+    )?;
+    let task = json!({"prompt": "Review a feature", "read_only": true, "working_dir": dir.path()});
+    let mut outside = task.clone();
+    outside["preferred_model"] = "codex".into();
+    let refused = session.tool("route_task", outside)?;
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    let reason = refused["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("only allows preferred_model=\"claude\""),
+        "{reason}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receipt)?,
+        "",
+        "the record opens with the router and a refused task is not a delegation"
+    );
+    let done = session.tool("route_task", task)?;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["attempts"][0]["model"], "claude", "{done}");
+    let recorded = std::fs::read_to_string(&receipt)?;
+    assert_eq!(recorded.lines().count(), 1, "{recorded}");
+    assert!(recorded.trim_end().ends_with(" claude"), "{recorded}");
+    Ok(())
+}
+
+#[test]
+fn a_worker_delegates_to_the_next_layer_without_recording_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(
+        dir.path(),
+        [Fixture::Success, Fixture::Success, Fixture::Success],
+        10,
+    )?;
+    let receipt = dir.path().join("delegated.txt");
+    let mut session = Session::start_with(
+        &config,
+        json!({}),
+        &[
+            (
+                "SANTARO_CHAIN",
+                r#"[{"backend":"claude"},{"backend":"agy"}]"#.to_owned(),
+            ),
+            ("SANTARO_DEPTH", "1".to_owned()),
+            ("SANTARO_RECEIPT", receipt.display().to_string()),
+        ],
+    )?;
+    let task = json!({"prompt": "Review a feature", "read_only": true, "working_dir": dir.path()});
+    let done = session.tool("route_task", task)?;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["attempts"][0]["model"], "agy", "{done}");
+    assert!(!receipt.exists());
+    Ok(())
+}
+
+#[test]
 fn a_quota_error_still_spills_to_the_next_backend() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config(
@@ -510,7 +567,6 @@ fn unfinished_work_fails_over_without_cooldown() -> Result<()> {
     )?;
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
-    // codex's unfinished work fails over to agy; agy not finishing returns to the orchestrator.
     assert_eq!(result["status"], "incomplete", "{result}");
     let attempts = result["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2);
@@ -529,7 +585,6 @@ fn unfinished_work_fails_over_without_cooldown() -> Result<()> {
 #[test]
 fn stays_incomplete_with_reasons_when_no_backend_finishes() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // The last attempt fails outright, which must not hide the unfinished work.
     let config = config(
         dir.path(),
         [Fixture::Incomplete, Fixture::Denied, Fixture::Fail],
@@ -559,7 +614,6 @@ fn quota_words_in_tool_output_are_not_a_rate_limit() -> Result<()> {
     )?;
     let mut session = Session::start(&config)?;
     let result = session.tool("route_task", args(dir.path()))?;
-    // A plain failure, not a rate limit: it stops the task rather than spilling over.
     assert_eq!(result["status"], "failed", "{result}");
     let attempts = result["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 1);
@@ -689,7 +743,6 @@ fn streams_progress_and_stops_after_timeout() -> Result<()> {
     )?;
     let result = &response["structuredContent"];
     assert_eq!(response["isError"], true);
-    // A timeout is a hard stop: no failover, so agy's weekly gate is never reached.
     assert_eq!(result["status"], "timed_out", "{result}");
     assert_eq!(result["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(result["attempts"][0]["status"], "timed_out");
@@ -821,7 +874,6 @@ async fn baton_discovery_authenticates_streams_and_cleans_up() -> Result<()> {
 fn run_local_runs_commands_refuses_destructive_ones_and_records_the_run() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
-    // No model is listening: the runner must still run the commands and report them.
     let mut text = std::fs::read_to_string(&config)?;
     text = text.replace("[local]\nenabled = false\n", "");
     text.push_str("[local]\nendpoint = \"http://127.0.0.1:9\"\ntimeout_ms = 500\n");
@@ -997,7 +1049,6 @@ fn rotates_codex_accounts_before_spilling_over() -> Result<()> {
         .collect();
     assert_eq!(models, ["codex", "codex", "agy"], "{result}");
     assert_eq!(result["status"], "completed", "{result}");
-    // Spent accounts cool down on their own; Codex as a whole reads as cooling only once both are.
     let report = session.tool("get_usage_report", json!({}))?;
     assert!(
         report["models"][0]["cooldown_until_unix"].is_number(),
@@ -1010,7 +1061,6 @@ fn rotates_codex_accounts_before_spilling_over() -> Result<()> {
 fn open_baton_without_mcp_apps_reports_the_failure_honestly() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
-    // No MCP Apps capability and Baton's port is closed: an error, never a claimed success.
     let mut session = Session::start(&config)?;
     let response = session.call("tools/call", json!({"name": "open_baton", "arguments": {}}))?;
     assert_eq!(response["isError"], true, "{response}");
@@ -1040,12 +1090,6 @@ fn open_baton_falls_back_to_the_opener_without_mcp_apps() -> Result<()> {
     Ok(())
 }
 
-/// `force_override` is the user's approval to use one backend past its quota policy. It used to
-/// be read only at the weekly-threshold gate, and only when the preferred backend had already
-/// been selected, while the availability filter ran first: a preferred backend in cooldown or at
-/// its five-hour limit was dropped before the override was ever consulted. The reported symptoms
-/// were `preferred_model="claude", force_override=true` running codex and reporting "No eligible
-/// backends remain", and `preferred_model="agy"` reporting "unavailable".
 #[test]
 fn force_override_runs_the_preferred_backend_past_its_own_five_hour_limit() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1083,7 +1127,6 @@ fn force_override_runs_the_preferred_backend_past_its_own_five_hour_limit() -> R
     Ok(())
 }
 
-/// The same approval waives a cooldown, the other half of what `available()` rules out.
 #[test]
 fn force_override_waives_a_cooldown_on_the_preferred_backend() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1111,9 +1154,6 @@ fn force_override_waives_a_cooldown_on_the_preferred_backend() -> Result<()> {
     Ok(())
 }
 
-/// An unmeasured window reports no percentage rather than a guess. agy was reported at "122%
-/// of its five-hour window" from estimate units against a placeholder capacity, which also made
-/// it unavailable. `calibrate_usage` is what turns a window into a measurement.
 #[test]
 fn usage_reports_unknown_windows_as_unknown() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1125,7 +1165,6 @@ fn usage_reports_unknown_windows_as_unknown() -> Result<()> {
         assert_eq!(model["five_hour_source"], "unknown", "{model}");
         assert_eq!(model["weekly_source"], "unknown", "{model}");
     }
-    // Work charges a load, and the windows stay unmeasured rather than inventing a percentage.
     session.tool("route_task", args(dir.path()))?;
     let report = session.tool("get_usage_report", json!({}))?;
     let codex = &report["models"][0];
@@ -1142,16 +1181,11 @@ fn usage_reports_unknown_windows_as_unknown() -> Result<()> {
     Ok(())
 }
 
-/// A configured `binary` that no longer exists (a Store package that updated under its version
-/// folder, an npm global that moved) made every task on that backend die with
-/// `Could not launch codex: The system cannot find the path specified. (os error 3)`, burning an
-/// attempt and a cooldown each time. A backend with no executable is now simply not a candidate.
 #[test]
 fn a_backend_with_no_executable_is_skipped_instead_of_failing_the_task() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = config_missing(dir.path(), &["codex"])?;
     let mut session = Session::start_with(&config, json!({}), &sealed_env(dir.path()))?;
-    // Without preferred_model: asking for a backend that cannot run is a hard stop instead.
     let mut request = args(dir.path());
     request.as_object_mut().unwrap().remove("preferred_model");
     let result = session.tool("route_task", request.clone())?;
@@ -1167,7 +1201,6 @@ fn a_backend_with_no_executable_is_skipped_instead_of_failing_the_task() -> Resu
         "codex cannot launch, so it is never attempted: {models:?}"
     );
 
-    // Forcing cannot conjure an executable, so it does not put codex back in the running.
     let mut forced = request;
     forced["force_override"] = true.into();
     let result = session.tool("route_task", forced)?;
@@ -1219,7 +1252,6 @@ fn open_baton_returns_the_app_when_the_client_advertises_mcp_apps() -> Result<()
 
 #[test]
 fn an_unconfigured_preferred_backend_is_a_hard_stop() -> Result<()> {
-    // The bug: preferred_model "opencode" with no [backends.opencode] silently ran codex.
     let dir = tempfile::tempdir()?;
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
     let mut session = Session::start(&config)?;
@@ -1237,8 +1269,6 @@ fn an_unconfigured_preferred_backend_is_a_hard_stop() -> Result<()> {
 
 #[test]
 fn a_preferred_local_model_is_retried_after_its_own_failure() -> Result<()> {
-    // The bug: a timed-out opencode run left opencode in failure backoff, and the next
-    // preferred_model "opencode" task silently ran agy instead of the local model.
     let dir = tempfile::tempdir()?;
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
     add_opencode(&config, Fixture::Fail)?;
@@ -1255,11 +1285,8 @@ fn a_preferred_local_model_is_retried_after_its_own_failure() -> Result<()> {
     Ok(())
 }
 
-/// Adds an opencode backend running `fixture` to a test config.
 fn add_opencode(config: &Path, fixture: Fixture) -> Result<()> {
     let (binary, mut args) = command(fixture);
-    // Santaro puts `--dir <working dir>` first in opencode's arguments unless one is given,
-    // which a shell would read as its own option. Give one after a trailing comment instead.
     if let Some(script) = args.last_mut() {
         script.push_str(" #");
     }
@@ -1276,8 +1303,6 @@ fn add_opencode(config: &Path, fixture: Fixture) -> Result<()> {
 
 #[test]
 fn unfinished_work_pinned_to_the_local_model_stays_local() -> Result<()> {
-    // The bug: an incomplete opencode run with preferred_model "opencode" failed over to
-    // codex, spending cloud quota on work the caller pinned to the local model.
     let dir = tempfile::tempdir()?;
     let config = config(dir.path(), [Fixture::Success; 3], 10)?;
     add_opencode(&config, Fixture::Incomplete)?;
@@ -1395,7 +1420,6 @@ fn completion_marker_does_not_prove_changes_or_passing_checks() -> Result<()> {
     Ok(())
 }
 
-// Each response closes the connection. Only the test endpoint receives requests.
 fn mock_ollama(replies: Vec<Value>) -> Result<String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let endpoint = format!("http://{}", listener.local_addr()?);

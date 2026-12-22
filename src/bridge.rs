@@ -33,8 +33,6 @@ struct Runtime {
     token: String,
 }
 
-// The owner lock stays held until the descriptor has been removed. A second
-// stdio instance can still serve MCP and takes over discovery when this exits.
 struct Discovery {
     file: PathBuf,
     _lock: File,
@@ -233,7 +231,6 @@ async fn respond(
         .expect("static HTTP headers"))
 }
 
-/// `under` (a percent-encoded directory) and `limit` from a `/v1/tasks` query.
 pub struct TasksQuery {
     pub under: Option<String>,
     pub limit: u32,

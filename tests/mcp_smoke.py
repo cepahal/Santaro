@@ -44,7 +44,6 @@ def exercise(server, home, config):
     x = int.from_bytes(os.urandom(2))
     args = dict(goal=f"Create {name}.py with a Python function score(n) returning n squared minus {x}.",
                 working_dir=str(work), files=[name + ".py"])
-    # The server must reject an absent model even with cloud CLIs available.
     missing = "missing-" + os.urandom(8).hex()
     failure = tool("run_local", **args, model=missing)
     assert failure["isError"], failure
@@ -54,7 +53,6 @@ def exercise(server, home, config):
     assert tool("get_task_status", task_id=failed["task_id"])["isError"]
     assert tool("wait_for_tasks", task_ids=[failed["task_id"]])["isError"]
     assert not (work / (name + ".py")).exists()
-    # A new pinned task should still run after the failed one.
     task = tool("run_local", **args, async_mode=True,
                 verify=f'python -c "from {name} import score; assert score(9) == {81-x}"')
     assert task["structuredContent"]["status"] == "accepted", task

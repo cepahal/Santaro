@@ -29,17 +29,11 @@ pub struct Db {
     _lock: File,
 }
 
-/// Where a window's percentage comes from. Santaro can only *measure* a window when the backend
-/// reports it or the user calibrates it. Local estimate units have no conversion to a percentage
-/// (their capacities are uncalibrated guesses), so an unmeasured window has no number at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// The backend's own rate-limit report.
     Observed,
-    /// A percentage the user entered with `calibrate_usage`.
     Calibrated,
-    /// No live reading and no calibration: Santaro does not know.
     Unknown,
 }
 
@@ -63,7 +57,6 @@ impl Source {
 #[derive(Debug, Clone, Serialize)]
 pub struct Usage {
     pub model: Backend,
-    /// Measured utilization, or `None` when nothing measures the window.
     pub five_hour_pct: Option<f64>,
     pub weekly_pct: Option<f64>,
     pub weekly_reset_at_unix: Option<i64>,
@@ -71,9 +64,6 @@ pub struct Usage {
     pub cooldown_until_unix: Option<i64>,
     pub attempts: u64,
     pub completed: u64,
-    /// Local estimate units charged to this backend, as a share of its configured capacity
-    /// (×100, the busier window). It orders a backend against the others and nothing else: the
-    /// capacities are placeholders, so it is not a utilization and never gates routing.
     pub load: f64,
     pub five_hour_source: Source,
     pub weekly_source: Source,
@@ -81,14 +71,10 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// A backend routing may pick. Only a cooldown or a *measured* full five-hour window rules
-    /// one out: a local estimate is not evidence that a real quota is spent.
     pub fn available(&self) -> bool {
         self.cooldown_until_unix.is_none() && self.five_hour_pct.is_none_or(|pct| pct < 100.0)
     }
 
-    /// How busy this backend looks for ranking: its measured utilization when a window has one,
-    /// else its estimate load. A measurement always beats the estimate it replaces.
     pub fn pressure(&self) -> f64 {
         match (self.five_hour_pct, self.weekly_pct) {
             (None, None) => self.load,
@@ -292,8 +278,6 @@ impl Db {
             tx.pragma_update(None, "user_version", 4)?;
         }
         if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))? < 5 {
-            // A calibration is a measurement the user supplies, stored beside backend readings.
-            // Rows written before this all came from the backends themselves.
             tx.execute_batch(
                 "ALTER TABLE observed_usage ADD COLUMN five_source TEXT NOT NULL DEFAULT 'observed';
                  ALTER TABLE observed_usage ADD COLUMN weekly_source TEXT NOT NULL DEFAULT 'observed';",
@@ -323,7 +307,7 @@ impl Db {
              ) THEN NULL ELSE 'Router restarted. Checkpoints are available for recovery.' END
              WHERE status IN ('queued', 'running')",
                 [time],
-            )?; // No router is alive, so no claim has an owner left to renew it.
+            )?;
             tx.execute(
                 "INSERT INTO claim_events (at, task_id, event, detail)
                  SELECT ?1, task_id, 'claim.expired', 'Router restarted' FROM claims GROUP BY task_id",
@@ -372,7 +356,6 @@ impl Db {
         Ok(serde_json::to_vec(&events)?)
     }
 
-    /// Recent tasks, newest first, optionally only those whose working_dir is `under` a folder.
     pub fn recent_tasks(
         connection: &Connection,
         query: &crate::bridge::TasksQuery,
@@ -421,7 +404,6 @@ impl Db {
         Ok(serde_json::to_vec(&tasks)?)
     }
 
-    /// Token totals per task and model over the past week, newest first.
     pub fn session_tokens(&self, time: i64) -> Result<Vec<SessionTokens>> {
         let connection = self.connection()?;
         let mut query = connection.prepare(
@@ -451,7 +433,6 @@ impl Db {
         Ok(rows)
     }
 
-    /// Saves a backend-reported reading. Fields the reading lacks keep their last value.
     pub fn observe(&self, model: &str, at: i64, observed: &Observed) -> Result<()> {
         self.connection()?.execute(
             "INSERT INTO observed_usage
@@ -520,13 +501,6 @@ impl Db {
         Ok(())
     }
 
-    // Hold this across reading quotas and reserving the selected backend.
-    /// Attempts of `model` running in any Santaro process: they share this database.
-    /// Attempts whose task already finished (a crashed run) do not count.
-    /// Attempts on `model` that hold a slot: their task is past admission (`running`, not
-    /// `queued`) and is not `except`. A queued task's reserved attempt is already marked
-    /// `running`, so counting queued tasks made two waiting OpenCode tasks block each other
-    /// forever.
     pub fn running_attempts(&self, model: &str, except: &str) -> Result<i64> {
         let connection = self.connection()?;
         Ok(connection.query_row(
@@ -565,7 +539,6 @@ impl Db {
         )
     }
 
-    /// Like `start_attempt` for runners outside the three backends, such as `local`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_named_attempt(
         &self,
@@ -645,7 +618,6 @@ impl Db {
                 params![name, time + seconds],
             )?;
         } else if status == "completed" {
-            // A finished run proves the backend works: drop any earlier failure backoff.
             tx.execute(
                 "UPDATE quotas SET cooldown_until = 0 WHERE model = ?1",
                 [&name],
@@ -682,7 +654,6 @@ impl Db {
         Ok(())
     }
 
-    /// When a quota key (a backend or one of its accounts) may run again; 0 when it may now.
     pub fn cooldown(&self, key: &str) -> Result<i64> {
         Ok(self
             .connection()?
@@ -704,7 +675,6 @@ impl Db {
         Ok(())
     }
 
-    /// Settles a `conflict` task once its changes were merged or dropped.
     pub fn resolve_conflict(&self, id: &str, status: &str, reason: Option<&str>) -> Result<bool> {
         Ok(self.connection()?.execute(
             "UPDATE tasks SET status = ?2, reason = ?3 WHERE id = ?1 AND status = 'conflict'",
@@ -722,7 +692,6 @@ impl Db {
             .flatten())
     }
 
-    /// Moves a live task between `running` and `queued` (waiting on overlapping work).
     pub fn set_task_status(&self, id: &str, status: &str) -> Result<()> {
         self.connection()?.execute(
             "UPDATE tasks SET status = ?2 WHERE id = ?1 AND status IN ('running', 'queued')",
@@ -738,7 +707,6 @@ impl Db {
         )
     }
 
-    /// Ends a task and its running attempts as failed with `reason`.
     pub fn abandon(&self, id: &str, reason: &str) -> Result<()> {
         let _admission = self.lock_admission()?;
         let mut connection = self.connection()?;
@@ -875,10 +843,6 @@ impl Db {
             weekly_source: Source::Unknown,
             observed_at_unix: None,
         };
-        // A reading is the window's utilization, full stop. Local estimates are never added on
-        // top: a backend's own report already counts the Santaro runs that produced it, and the
-        // report arrives mid-run while the charge lands at the end, so adding it double-counts
-        // every attempt against a capacity nobody calibrated.
         if let Some((at, five_pct, five_reset, weekly_pct, weekly_reset, five_src, weekly_src)) =
             reading
         {
@@ -902,10 +866,6 @@ impl Db {
         Ok(usage)
     }
 
-    /// Records percentages the user read off a CLI. A calibration is a measurement, so it is
-    /// stored where backend readings live and anchors the window the same way. It is not turned
-    /// into estimate units: those are in uncalibrated capacity units, so one delegated run used
-    /// to wipe a calibration out.
     pub fn calibrate(
         &self,
         model: Backend,
@@ -936,14 +896,11 @@ impl Db {
             start = time;
         }
         if reset_week || weekly_pct.is_some() {
-            // A reset and an invocation may occur in the same wall-clock second.
             tx.execute(
                 "UPDATE usage_events SET weekly = 0 WHERE model = ?1 AND at >= ?2",
                 params![name, start],
             )?;
         }
-        // Stamped with the calibration time, so an older backend reading found later loses.
-        // A window the call does not name keeps whatever measured it.
         tx.execute(
             "INSERT INTO observed_usage
                (model, at, five_pct, five_reset, weekly_pct, weekly_reset, five_source, weekly_source)
@@ -1072,8 +1029,6 @@ mod tests {
         backends.codex
     }
 
-    /// The real Claude backend: a five-hour "capacity" of 80 estimate units, against which one
-    /// delegated run charges hundreds. See `a_runs_own_charge_is_not_added_to_its_own_reading`.
     fn claude() -> BackendConfig {
         let mut config = backend();
         config.five_hour_capacity = 80.0;
@@ -1083,8 +1038,6 @@ mod tests {
 
     #[test]
     fn queued_opencode_tasks_do_not_hold_slots() -> Result<()> {
-        // The bug: two queued OpenCode tasks each counted the other's reserved attempt as
-        // running, so with two slots both waited forever.
         let dir = tempfile::tempdir()?;
         let db = Db::open(dir.path(), true, None)?;
         for (id, status) in [("a", "queued"), ("b", "queued"), ("c", "running")] {
@@ -1123,7 +1076,6 @@ mod tests {
         assert_eq!(before.weekly_pct, Some(75.0));
         assert_eq!(before.five_hour_source, Source::Calibrated);
         let after = db.usage(Backend::Codex, &config, start + FIVE_HOURS)?;
-        // The calibration only spoke for its own window. Past it, Santaro does not know.
         assert_eq!(after.five_hour_pct, None);
         assert_eq!(after.five_hour_source, Source::Unknown);
         assert_eq!(after.weekly_pct, Some(75.0));
@@ -1154,12 +1106,10 @@ mod tests {
         assert_eq!(usage.weekly_pct, Some(51.0));
         assert_eq!(usage.five_hour_source, Source::Observed);
         assert!(usage.available());
-        // After the five-hour reset only the weekly reading still applies.
         let later = db.usage(Backend::Codex, &config, time + 601)?;
         assert_eq!(later.five_hour_source, Source::Unknown);
         assert_eq!(later.five_hour_pct, None);
         assert_eq!(later.weekly_pct, Some(51.0));
-        // An older reading does not replace a newer one.
         db.observe(
             "codex",
             time - 10,
@@ -1175,10 +1125,6 @@ mod tests {
         Ok(())
     }
 
-    /// Claude streams its `rate_limit_event` while a run is still going; the run's estimated
-    /// charge lands when it finishes, after the reading. Adding that charge on top of the
-    /// reading made every run count itself twice, against a placeholder capacity: the live
-    /// database reported five-hour 330.4% and weekly 92.7% off a reading of 54% and 19%.
     #[test]
     fn a_runs_own_charge_is_not_added_to_its_own_reading() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1195,7 +1141,6 @@ mod tests {
                 weekly_reset: Some(time + 546_472),
             },
         )?;
-        // The charge the run recorded on finishing, taken from the live database.
         let attempt = db.start_attempt(
             "task",
             "general",
@@ -1228,8 +1173,6 @@ mod tests {
         assert_eq!(usage.weekly_pct, Some(19.0));
         assert_eq!(usage.five_hour_source, Source::Observed);
         assert!(usage.available(), "54% is not a spent window");
-        // What the old `reading + charge / capacity` sum produced from these same rows. The
-        // charge is still visible as load, where nothing can read it as a percentage.
         let charge = 221.118_070_373;
         assert!(
             (54.0 + charge / config.five_hour_capacity * 100.0 - 330.397_588_0).abs() < 1e-6,
@@ -1243,8 +1186,6 @@ mod tests {
         Ok(())
     }
 
-    /// Without a reading the estimate is units of an uncalibrated capacity, so it is reported as
-    /// no figure at all rather than as agy's "122% of the five-hour window".
     #[test]
     fn an_unmeasured_window_has_no_percentage_and_never_blocks_routing() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1275,8 +1216,6 @@ mod tests {
         Ok(())
     }
 
-    /// A calibration is the user's own measurement, so a later delegated run cannot erase it.
-    /// Before, it was stored as `pct × capacity` estimate units and one run swamped it.
     #[test]
     fn a_calibration_survives_the_next_run() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1299,7 +1238,6 @@ mod tests {
         assert_eq!(usage.five_hour_source, Source::Calibrated);
         assert_eq!(usage.weekly_pct, None, "the call named only one window");
         db.cancel_unstarted(attempt)?;
-        // A newer backend reading replaces the calibration; the backend knows better.
         db.observe(
             "claude",
             time + 120,

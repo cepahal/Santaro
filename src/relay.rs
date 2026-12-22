@@ -1,11 +1,3 @@
-//! Runs a sandboxed worker's subtasks outside its sandbox.
-//!
-//! Codex's Windows sandbox stops every process its shell starts from launching programs of its
-//! own, so a local model started from inside it cannot run a shell, search files or run tests.
-//! While a Codex worker runs, its router listens on a loopback port with a random token, and
-//! `santaro-router delegate` in the worker's shell sends the subtask here instead of routing it
-//! itself. The router then starts `delegate` again, unsandboxed, in the worker's own directory.
-
 use crate::config::Backend;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -24,8 +16,6 @@ pub const TOKEN_VAR: &str = "SANTARO_RELAY_TOKEN";
 const TOKEN_HEADER: &str = "x-santaro-relay";
 const MAX_REQUEST: usize = 1024 * 1024;
 
-/// One subtask, as `santaro-router delegate` was asked for it. The working directory is not
-/// part of it: the relay only runs subtasks in the directory of the worker it serves.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Subtask {
@@ -46,7 +36,6 @@ pub struct Subtask {
     pub title: Option<String>,
 }
 
-/// A running relay; it stops when dropped.
 pub struct Relay {
     pub url: String,
     pub token: String,
@@ -60,9 +49,6 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    /// Listens on 127.0.0.1. Each subtask runs `exe delegate` in `dir`, on the local model,
-    /// with `env` added: the worker's identity, so the subtask links to it in Baton and may
-    /// use the files it claimed.
     pub async fn start(
         exe: PathBuf,
         dir: PathBuf,
@@ -111,7 +97,6 @@ impl Relay {
         Ok(Self { url, token, stop })
     }
 
-    /// The variables that point `santaro-router delegate` at this relay.
     pub fn env(&self) -> [(String, String); 2] {
         [
             (URL_VAR.into(), self.url.clone()),
@@ -120,7 +105,6 @@ impl Relay {
     }
 }
 
-/// Only the outer request supplies verification. Never accept a command over HTTP.
 pub struct ParentCheck {
     pub files: Vec<String>,
     pub reads: Vec<String>,
@@ -201,7 +185,6 @@ impl Serving {
         let output = tokio::process::Command::new(&self.exe)
             .args(args)
             .envs(self.env.iter().map(|(key, value)| (key, value)))
-            // The child routes the subtask itself; it must not find this relay again.
             .env("SANTARO_RELAY_CHILD", "1")
             .env_remove(URL_VAR)
             .env_remove(TOKEN_VAR)
@@ -222,7 +205,6 @@ impl Serving {
     }
 }
 
-/// The `delegate` command line for a relayed subtask: the selected local model, in `dir`.
 fn delegate_args(dir: &Path, prompt_file: &Path, subtask: &Subtask) -> Vec<String> {
     let mut args = vec![
         "delegate".to_string(),
@@ -298,8 +280,6 @@ async fn read_request(socket: &mut TcpStream) -> Result<(String, Vec<u8>)> {
     Ok((head, body))
 }
 
-/// The worker side: sends a subtask to the relay named in the environment, if there is one.
-/// Returns `None` outside a relayed worker, so `delegate` routes the subtask itself.
 pub async fn forward(subtask: &Subtask) -> Option<Result<String>> {
     let url = std::env::var(URL_VAR).ok()?;
     let token = std::env::var(TOKEN_VAR).unwrap_or_default();
@@ -401,7 +381,6 @@ mod tests {
 
     #[tokio::test]
     async fn runs_an_authorized_subtask_and_reports_a_failed_one() {
-        // A missing executable: the request is accepted and the launch failure comes back.
         let relay = Relay::start(
             "santaro-relay-missing-exe".into(),
             ".".into(),

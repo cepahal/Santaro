@@ -3,16 +3,17 @@ use crate::{
     classifier::{Category, Classifier},
     config::{Backend, Config},
     db::{Confirmation, Db, Source, TaskStatus, Usage, now},
+    flow::{self, Chain},
     runner::{Outcome, Progress, Run, WorkerLink},
     workspace,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -24,47 +25,57 @@ const STATUS_INSTRUCTION: &str = "\n\nEnd your final answer with `SANTARO_STATUS
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRequest {
-    /// Task for the selected CLI backend.
+    #[schemars(description = "Task for the selected CLI backend.")]
     pub prompt: String,
-    /// Absolute path to an existing working directory.
+    #[schemars(description = "Absolute path to an existing working directory.")]
     pub working_dir: PathBuf,
-    /// Skip classification and use this known task category.
+    #[schemars(description = "Skip classification and use this known task category.")]
     pub task_hint: Option<Category>,
-    /// Try this backend before automatic choices.
+    #[schemars(description = "Try this backend before automatic choices.")]
     pub preferred_model: Option<Backend>,
-    /// Only run the selected backend, including on quota or incomplete work.
+    #[schemars(
+        description = "Only run the selected backend, including on quota or incomplete work."
+    )]
     #[serde(default)]
     pub no_failover: bool,
-    /// Specific model for the chosen backend (e.g. "gpt-6.2-sol" for codex, "opus" for claude). Passed to the CLI's model flag; ignored by backends that have none.
+    #[schemars(
+        description = "Specific model for the chosen backend (e.g. \"gpt-6.2-sol\" for codex, \"opus\" for claude). Passed to the CLI's model flag; ignored by backends that have none."
+    )]
     #[serde(default)]
     pub model_name: Option<String>,
-    /// Set only with user confirmation. With preferred_model, that backend is tried first and
-    /// its weekly threshold, cooldown and five-hour limit are waived for this one attempt;
-    /// without one, the threshold is waived for whichever backend is selected. Later retries go
-    /// through the gate again, and no override reaches a backend with no executable.
+    #[schemars(
+        description = "Set only with user confirmation. With preferred_model, that backend is tried first and\nits weekly threshold, cooldown and five-hour limit are waived for this one attempt;\nwithout one, the threshold is waived for whichever backend is selected. Later retries go\nthrough the gate again, and no override reaches a backend with no executable."
+    )]
     #[serde(default)]
     pub force_override: bool,
-    /// Start the task and return an ID for polling.
+    #[schemars(description = "Start the task and return an ID for polling.")]
     #[serde(default)]
     pub async_mode: bool,
-    /// Baton labels and relationships for this delegated run.
+    #[schemars(description = "Baton labels and relationships for this delegated run.")]
     pub baton: Option<BatonContext>,
-    /// Paths (relative to working_dir) this task will edit: write claims. Disjoint writers share
-    /// the directory; a writer that overlaps another runs at the same time in an isolated git
-    /// worktree and is merged back when done (outside git it waits instead). Leave empty for
-    /// work that may touch anything: it then claims the whole working_dir.
+    #[schemars(
+        description = "Paths (relative to working_dir) this task will edit: write claims. Disjoint writers share\nthe directory; a writer that overlaps another runs at the same time in an isolated git\nworktree and is merged back when done (outside git it waits instead). Leave empty for\nwork that may touch anything: it then claims the whole working_dir."
+    )]
     #[serde(default)]
     pub files: Vec<String>,
-    /// Paths this task reads and relies on: shared read claims. A writer of these runs isolated.
+    #[schemars(
+        description = "Paths this task reads and relies on: shared read claims. A writer of these runs isolated."
+    )]
     #[serde(default)]
     pub reads: Vec<String>,
-    /// Paths this task may touch later: soft intents. They never block; overlaps are reported.
+    #[schemars(
+        description = "Paths this task may touch later: soft intents. They never block; overlaps are reported."
+    )]
     #[serde(default)]
     pub intents: Vec<String>,
-    /// The task only reads (research, review, questions) and never conflicts with other tasks.
+    #[schemars(
+        description = "The task only reads (research, review, questions) and never conflicts with other tasks."
+    )]
     #[serde(default)]
     pub read_only: bool,
-    /// Trusted shell command to run after edits. Completion requires an exit code of zero.
+    #[schemars(
+        description = "Trusted shell command to run after edits. Completion requires an exit code of zero."
+    )]
     #[serde(default)]
     pub verify: Option<String>,
 }
@@ -72,16 +83,24 @@ pub struct RouteRequest {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BatonContext {
-    /// Stable UUID for the orchestrator's conversation (any MCP host: Claude, Codex, ...). Defaults to this MCP connection's orchestrator.
+    #[schemars(
+        description = "Stable UUID for the orchestrator's conversation (any MCP host: Claude, Codex, ...). Defaults to this MCP connection's orchestrator."
+    )]
     pub orchestrator_id: Option<String>,
-    /// IDs from earlier Santaro runs whose work this task uses, reviews, or continues.
+    #[schemars(
+        description = "IDs from earlier Santaro runs whose work this task uses, reviews, or continues."
+    )]
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Short session label for the Baton canvas, visible if the session is shared.
+    #[schemars(
+        description = "Short session label for the Baton canvas, visible if the session is shared."
+    )]
     pub title: Option<String>,
-    /// Work area for the session's domain tag.
+    #[schemars(description = "Work area for the session's domain tag.")]
     pub domain: Option<WorkDomain>,
-    /// Delegation layer, set by Santaro: 1 for the orchestrator's own tasks.
+    #[schemars(
+        description = "Delegation layer, set by Santaro: 1 for the orchestrator's own tasks."
+    )]
     #[serde(default, skip_deserializing)]
     #[schemars(skip)]
     pub depth: Option<u8>,
@@ -102,24 +121,17 @@ pub struct Router {
     config: Config,
     classifier: Classifier,
     pub child_path: OsString,
-    /// When this process last looked for a Codex rate-limit reading on disk.
     codex_checked: Mutex<Option<Instant>>,
-    /// Cancellation for every task this process is running.
     pub active: Mutex<HashMap<String, CancellationToken>>,
-    /// Woken when a task here releases its claims, so waiting tasks look again at once.
     claims_changed: Notify,
-    /// This router's delegation layer: 0 for the orchestrator's, n for a layer-n worker's.
     pub depth: u8,
-    /// Backends this router never picks: a worker routes to other CLIs, the last layer to local models.
     excluded: Vec<Backend>,
-    /// Per orchestrator, routed tasks that finished since its last run_local.
     unverified: Mutex<HashMap<String, Vec<String>>>,
     accounts: crate::accounts::Accounts,
-    /// Each backend's executable, resolved at startup. `Err` is why that backend cannot run at
-    /// all, so routing skips it instead of failing a task on it.
-    binaries: HashMap<Backend, std::result::Result<PathBuf, String>>,
-    /// The worker task whose CLI started this router (`santaro-router delegate` or a worker's
-    /// MCP server). Its subtasks run on its behalf: they neither wait for it nor for its claims.
+    chain: Option<Chain>,
+    receipt: Option<PathBuf>,
+    pub restricted: bool,
+    binaries: crate::locate::Found,
     worker_task: Option<String>,
 }
 
@@ -127,7 +139,6 @@ pub enum Start {
     Accepted(Box<Job>),
     Confirmation(Confirmation),
     Disabled,
-    /// No backend can take the task, and why.
     Unavailable(String),
 }
 
@@ -138,7 +149,6 @@ pub struct Job {
     category: Category,
     model: Backend,
     attempt: i64,
-    /// The claim decision taken on arrival, so overlapping tasks keep their arrival order.
     admission: Option<claims::Decision>,
 }
 
@@ -168,15 +178,26 @@ impl Router {
         let parent = std::env::var("SANTARO_PARENT_BACKEND")
             .ok()
             .and_then(|name| Backend::parse(&name));
-        let excluded = excluded(depth, config.routing.max_depth, parent);
+        let chain = Chain::from_env()?;
+        let excluded = match &chain {
+            Some(chain) => chain.closed(depth),
+            None => excluded(depth, config.routing.max_depth, parent),
+        };
+        let restricted =
+            depth > 0 && parent.is_some_and(|parent| !config.backend(parent).run_commands);
+        let receipt = std::env::var_os(flow::RECEIPT_VAR)
+            .filter(|_| depth == 0)
+            .map(PathBuf::from);
+        if let Some(path) = &receipt {
+            flow::open_record(path)
+                .with_context(|| format!("opening the delegation record {}", path.display()))?;
+        }
         let db = Db::open(
             &config.state_dir()?,
             config.routing.initially_enabled,
             config.legacy_state_dir()?.as_deref(),
         )?;
-        let binaries: HashMap<_, _> = crate::locate::resolve_all(&config, &child_path)
-            .into_iter()
-            .collect();
+        let binaries = crate::locate::resolve_all(&config, &child_path);
         for (model, resolved) in &binaries {
             match resolved {
                 Ok(path) if path != &config.backend(*model).binary => {
@@ -189,7 +210,7 @@ impl Router {
             }
         }
         Ok(Self {
-            binaries,
+            binaries: crate::locate::Found::new(binaries),
             worker_task: std::env::var("SANTARO_WORKER_TASK")
                 .ok()
                 .filter(|id| id.parse::<uuid::Uuid>().is_ok()),
@@ -204,6 +225,9 @@ impl Router {
             excluded,
             unverified: Mutex::new(HashMap::new()),
             accounts: Default::default(),
+            chain,
+            receipt,
+            restricted,
         })
     }
 
@@ -233,7 +257,6 @@ impl Router {
         &self.config
     }
 
-    /// Codex writes its rate limits into every rollout, including runs outside Santaro.
     fn refresh_codex_reading(&self) {
         let Ok(mut checked) = self.codex_checked.lock() else {
             return;
@@ -259,7 +282,6 @@ impl Router {
     }
 
     fn usage(&self, time: i64) -> Result<Vec<Usage>> {
-        // With several Codex logins, the default home's rollouts speak for only one of them.
         if self.config.backends.codex.accounts.is_empty() {
             self.refresh_codex_reading();
         }
@@ -274,8 +296,6 @@ impl Router {
             .collect()
     }
 
-    /// A backend with several accounts reads as its best available account: it is
-    /// in cooldown only once every account is, and estimates spread over all of them.
     fn pool(
         &self,
         model: Backend,
@@ -318,7 +338,6 @@ impl Router {
             }
             None => usage.load /= config.accounts.len() as f64,
         }
-        // A backend-wide failure backoff still applies; a quota cooldown belongs to its account.
         usage
     }
 
@@ -370,6 +389,34 @@ impl Router {
                 "Ollama editing is disabled in [local]".into(),
             ));
         }
+        if let Some(chain) = &self.chain {
+            let open = chain.open(self.depth);
+            let layer = match request.preferred_model {
+                None => open.first(),
+                Some(preferred) => open.iter().find(|layer| layer.backend == preferred),
+            };
+            let Some(layer) = layer else {
+                let allowed = open
+                    .iter()
+                    .map(|layer| layer.describe())
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                return Ok(Start::Unavailable(if allowed.is_empty() {
+                    "This is the last layer of the delegation flow; do the work yourself".into()
+                } else {
+                    format!("The delegation flow only allows {allowed} here")
+                }));
+            };
+            request.preferred_model = Some(layer.backend);
+            if layer.model.is_some() {
+                request.model_name = layer.model.clone();
+            }
+        }
+        if request.verify.is_some() && self.restricted {
+            return Ok(Start::Unavailable(
+                "This worker may not run commands, so it cannot pass verify; leave verification to the orchestrator".into(),
+            ));
+        }
         if let Some(command) = &request.verify
             && let Some(reason) = crate::local::refusal(command)
         {
@@ -407,8 +454,6 @@ impl Router {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let attempt = self.reserve(&id, category, model, &request.prompt, time, &request)?;
-        // Claim under the same admission lock, in arrival order. A task that depends on
-        // unfinished work claims later, once that work is done.
         let admission = if self.waiting_on_dependency(&request)?.is_none() {
             Some(self.db.claim(
                 &id,
@@ -419,6 +464,10 @@ impl Router {
         } else {
             None
         };
+        if let Some(path) = &self.receipt {
+            flow::record(path, &id, model)
+                .with_context(|| format!("recording the delegation in {}", path.display()))?;
+        }
         Ok(Start::Accepted(Box::new(Job {
             admission,
             id,
@@ -430,21 +479,36 @@ impl Router {
         })))
     }
 
-    /// The executable this backend launches with, or why it has none.
-    pub fn binary(&self, model: Backend) -> std::result::Result<&Path, &str> {
-        match self.binaries.get(&model) {
-            Some(Ok(path)) => Ok(path),
-            Some(Err(reason)) => Err(reason),
-            None => Err("this backend is not configured"),
-        }
+    pub fn binary(&self, model: Backend) -> crate::locate::Resolved {
+        self.binaries.current(model, || {
+            crate::locate::resolve(&self.config, &self.child_path, model)
+        })
+    }
+
+    pub fn rescan(&self, model: Backend) -> crate::locate::Resolved {
+        self.binaries.rescan(model, || {
+            crate::locate::resolve(&self.config, &self.child_path, model)
+        })
+    }
+
+    pub fn classifier(&self) -> &Classifier {
+        &self.classifier
+    }
+
+    pub fn ready(&self, model: Backend) -> Result<bool> {
+        let threshold = self.config.routing.weekly_threshold_pct;
+        Ok(self.launchable(model)
+            && self.usage(now())?.iter().any(|usage| {
+                usage.model == model
+                    && usage.available()
+                    && usage.weekly_pct.is_none_or(|pct| pct < threshold)
+            }))
     }
 
     fn launchable(&self, model: Backend) -> bool {
         model == Backend::Ollama && self.config.local.enabled || self.binary(model).is_ok()
     }
 
-    /// Why nothing can take the task, naming each backend and its own reason. Without this a
-    /// missing executable reads the same as a spent quota, and the caller retries forever.
     fn why_unavailable(&self, tried: &[Backend], time: i64) -> Result<String> {
         let mut reasons = Vec::new();
         for usage in self.usage(time)? {
@@ -453,7 +517,7 @@ impl Router {
                 continue;
             }
             let reason = if let Err(missing) = self.binary(model) {
-                missing.to_owned()
+                missing
             } else if tried.contains(&model) {
                 "already tried for this task".to_owned()
             } else if let Some(until) = usage.cooldown_until_unix {
@@ -483,19 +547,16 @@ impl Router {
         if !self.db.enabled()? {
             return Ok(Selection::Disabled);
         }
-        // A backend the caller asked for that cannot run at all is a hard stop: silently
-        // handing the task to another CLI hid an unconfigured opencode behind codex and agy.
-        if let Some(model) = preferred.filter(|model| !tried.contains(model)) {
-            if model != Backend::Ollama
-                && let Err(reason) = self.binary(model)
-            {
-                return Ok(Selection::Unavailable(format!(
-                    "preferred_model {} cannot run: {reason}. Configure [backends.{}] in {} or route without preferred_model.",
-                    model.name(),
-                    model.name(),
-                    crate::config::Config::path_hint(),
-                )));
-            }
+        if let Some(model) = preferred.filter(|model| !tried.contains(model))
+            && model != Backend::Ollama
+            && let Err(reason) = self.binary(model)
+        {
+            return Ok(Selection::Unavailable(format!(
+                "preferred_model {} cannot run: {reason}. Configure [backends.{}] in {} or route without preferred_model.",
+                model.name(),
+                model.name(),
+                crate::config::Config::path_hint(),
+            )));
         }
         let mut candidates = self.usage(time)?;
         let affinity = match category {
@@ -510,7 +571,6 @@ impl Router {
             } else if Some(model) == affinity {
                 1
             } else if model.is_local() {
-                // A small local model only takes work it is asked for, or when nothing else can.
                 4
             } else if model == Backend::Claude {
                 3
@@ -528,14 +588,8 @@ impl Router {
             };
             candidate.pressure() + penalty
         };
-        // The backend the caller forced. Its quota gates do not apply to it: the user approved
-        // this one call on this one backend, which is the whole point of force_override.
-        // A preferred local model counts as forced: it has no quota to protect, and a failure
-        // backoff from its last run must not hand this task to a cloud CLI instead.
         let forced = preferred.filter(|model| force || model.is_local());
         candidates.retain(|usage| {
-            // Forcing cannot conjure an executable, so an unlaunchable backend is never a
-            // candidate. A quota gate is a policy and force_override waives it.
             (!local_only(preferred) || Some(usage.model) == preferred)
                 && self.launchable(usage.model)
                 && (usage.available() || Some(usage.model) == forced)
@@ -552,8 +606,6 @@ impl Router {
         };
         let threshold_pct = self.config.routing.weekly_threshold_pct;
         let override_selected = force && preferred.is_none_or(|model| model == selected.model);
-        // Only a measured weekly figure gates a backend. An estimate against a placeholder
-        // capacity is not evidence that a real quota is nearly spent.
         let over_threshold =
             |usage: &Usage| usage.weekly_pct.is_some_and(|pct| pct >= threshold_pct);
         if over_threshold(selected) && !override_selected {
@@ -668,7 +720,6 @@ impl Router {
             .ok_or_else(|| anyhow!("task disappeared from database"))
     }
 
-    /// Registers a task's cancellation so cancel_task can reach it.
     pub fn track(&self, id: &str, cancel: &CancellationToken) {
         if let Ok(mut active) = self.active.lock() {
             active.insert(id.to_string(), cancel.clone());
@@ -681,7 +732,6 @@ impl Router {
         }
     }
 
-    /// Cancels a task this process runs. Returns false when it runs elsewhere or not at all.
     pub fn cancel(&self, id: &str) -> bool {
         let token = self.active.lock().ok().and_then(|a| a.get(id).cloned());
         match token {
@@ -693,8 +743,6 @@ impl Router {
         }
     }
 
-    /// Routed tasks of this orchestrator that finished since its last run_local,
-    /// so a verification run links back to the work it checks.
     pub fn take_unverified(&self, orchestrator: &str) -> Vec<String> {
         self.unverified
             .lock()
@@ -703,7 +751,6 @@ impl Router {
             .unwrap_or_default()
     }
 
-    /// The claims a request asks for, as absolute paths.
     fn claim_request(&self, request: &RouteRequest) -> claims::Request {
         let dir = &request.working_dir;
         let resolve = |paths: &[String]| -> Vec<String> {
@@ -718,7 +765,6 @@ impl Router {
             resolve(&request.files)
         };
         if writes.is_empty() && !request.read_only {
-            // Work that may touch anything claims the whole directory.
             writes.push(claims::resolve(dir, "."));
         }
         claims::Request {
@@ -737,7 +783,6 @@ impl Router {
         self.claims_changed.notify_waiters();
     }
 
-    /// Renews the task's leases until `stop`, so only a crashed run's claims lapse.
     fn keep_alive(&self, id: &str, stop: &CancellationToken) {
         let lease = self.config.routing.claim_lease_seconds;
         let Ok(state) = self.config.state_dir() else {
@@ -745,7 +790,6 @@ impl Router {
         };
         let (id, stop) = (id.to_string(), stop.clone());
         tokio::spawn(async move {
-            // A connection of its own: the router's may be busy with a long write.
             let Ok(db) = Db::open(&state, true, None) else {
                 return;
             };
@@ -763,7 +807,6 @@ impl Router {
         });
     }
 
-    /// Share the local inference limit across native Ollama and legacy OpenCode tasks.
     fn local_slot_busy(&self, id: &str, request: &RouteRequest) -> Result<Option<String>> {
         if !local_only(request.preferred_model) {
             return Ok(None);
@@ -779,13 +822,11 @@ impl Router {
             .then(|| format!("waiting for a local model slot ({running}/{max} running)")))
     }
 
-    /// Whether a task this one depends on is still unfinished.
     fn waiting_on_dependency(&self, request: &RouteRequest) -> Result<Option<String>> {
         let Some(baton) = &request.baton else {
             return Ok(None);
         };
         for dependency in &baton.depends_on {
-            // The parent worker is waiting on this task; it links the two, it is no prerequisite.
             if self.worker_task.as_deref() == Some(dependency.as_str()) {
                 continue;
             }
@@ -804,8 +845,6 @@ impl Router {
         !request.read_only && workspace::repo_root(&request.working_dir, &self.child_path).is_some()
     }
 
-    /// Waits for dependencies, then claims the task's files. Returns where it runs,
-    /// or None when it was cancelled first.
     async fn admit(
         &self,
         id: &str,
@@ -822,8 +861,6 @@ impl Router {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            // Limit concurrent local model requests across every
-            // Santaro process (SANTARO_MAX_OPENCODE, default 2), so the machine stays usable.
             if let Some(reason) = self.local_slot_busy(id, request)? {
                 if !queued {
                     self.db.set_task_status(id, "queued")?;
@@ -840,7 +877,6 @@ impl Router {
                 }
                 continue;
             }
-            // The first decision was taken on arrival; later ones as claims are released.
             let pending = match first.take() {
                 Some(decision) => Ok(decision),
                 None => match self.waiting_on_dependency(request)? {
@@ -853,47 +889,41 @@ impl Router {
             };
             let waiting = match pending {
                 Err(reason) => Some(reason),
-                Ok(decision) => {
-                    match decision {
-                        claims::Decision::Shared => break Place::Shared,
-                        claims::Decision::Isolate { holder, path } => {
-                            let parent = self.config.state_dir()?.join("workspaces");
-                            let dir = request.working_dir.clone();
-                            let child_path = self.child_path.clone();
-                            let task = id.to_string();
-                            let created = tokio::task::spawn_blocking(move || {
-                                workspace::create(&dir, &parent, &task, &child_path)
-                            })
-                            .await?;
-                            match created {
-                                Ok(workspace) => {
-                                    self.db.claim_event(
-                                        id,
-                                        "workspace.created",
-                                        &[path],
-                                        Some(&format!(
-                                            "{holder} holds an overlapping claim; working in {}",
-                                            workspace.run_dir.display()
-                                        )),
-                                    )?;
-                                    break Place::Isolated(workspace);
-                                }
-                                Err(error) => {
-                                    // Without a workspace it must not share the tree: give the
-                                    // claims back and wait like a non-git directory.
-                                    self.db.release_claims(id)?;
-                                    tracing::warn!(%error, task_id = %id, "Could not create a workspace");
-                                    Some(format!(
-                                        "{holder} holds {path}; isolation failed: {error}"
-                                    ))
-                                }
+                Ok(decision) => match decision {
+                    claims::Decision::Shared => break Place::Shared,
+                    claims::Decision::Isolate { holder, path } => {
+                        let parent = self.config.state_dir()?.join("workspaces");
+                        let dir = request.working_dir.clone();
+                        let child_path = self.child_path.clone();
+                        let task = id.to_string();
+                        let created = tokio::task::spawn_blocking(move || {
+                            workspace::create(&dir, &parent, &task, &child_path)
+                        })
+                        .await?;
+                        match created {
+                            Ok(workspace) => {
+                                self.db.claim_event(
+                                    id,
+                                    "workspace.created",
+                                    &[path],
+                                    Some(&format!(
+                                        "{holder} holds an overlapping claim; working in {}",
+                                        workspace.run_dir.display()
+                                    )),
+                                )?;
+                                break Place::Isolated(workspace);
+                            }
+                            Err(error) => {
+                                self.db.release_claims(id)?;
+                                tracing::warn!(%error, task_id = %id, "Could not create a workspace");
+                                Some(format!("{holder} holds {path}; isolation failed: {error}"))
                             }
                         }
-                        claims::Decision::Wait { holder, path } => {
-                            Some(format!("{holder} holds {path}"))
-                        }
                     }
-                }
+                    claims::Decision::Wait { holder, path } => {
+                        Some(format!("{holder} holds {path}"))
+                    }
+                },
             };
             if let Some(reason) = waiting {
                 if !queued {
@@ -919,8 +949,6 @@ impl Router {
         Ok(Some(place))
     }
 
-    /// Merges an isolated run's changes into the shared tree, once no shared-tree claim
-    /// covers the files it changed. A patch that no longer applies becomes a `conflict`.
     async fn merge_back(
         &self,
         id: &str,
@@ -954,7 +982,6 @@ impl Router {
             Some(&saved.to_string_lossy()),
         )?;
         if !matches!(finish.status.as_str(), "completed" | "incomplete") {
-            // A failed or cancelled run keeps its changes for recovery, out of the shared tree.
             return Ok(Finish {
                 reason: Some(format!(
                     "{} Partial changes were kept out of the shared tree: patch {}, worktree {}.",
@@ -998,7 +1025,6 @@ impl Router {
                     });
                 }
                 Err(holder) => {
-                    // Log a wait once per holder, not on every retry.
                     if announced.as_ref() != Some(&holder) {
                         self.db.claim_event(
                             id,
@@ -1041,7 +1067,6 @@ impl Router {
             ..
         } = job;
         let mut tried = Vec::new();
-        // Set once an attempt reports unfinished work, so a later failure cannot hide it.
         let mut remaining: Option<String> = None;
         let original_prompt = &request.prompt;
         let mut prompt = format!("{original_prompt}{STATUS_INSTRUCTION}");
@@ -1052,7 +1077,6 @@ impl Router {
                 Some(request.working_dir.as_path()),
             ),
         };
-        // Each layer's router hands the next layer fewer choices, down to the local model.
         let worker = self.config.routing.worker_delegation.then(|| WorkerLink {
             task_id: id.clone(),
             orchestrator_id: request
@@ -1061,6 +1085,7 @@ impl Router {
                 .and_then(|b| b.orchestrator_id.clone()),
             depth: self.depth + 1,
             max_depth: self.config.routing.max_depth,
+            chain: self.chain.clone(),
         });
         loop {
             if cancel.is_cancelled() {
@@ -1077,9 +1102,8 @@ impl Router {
                 crate::local::edit_task(self, &request, &run_dir, attempt, progress, cancel).await?
             } else {
                 let binary = self
-                    .binary(model)
-                    .map_err(|reason| anyhow!("{} cannot be launched: {reason}", model.name()))?
-                    .to_path_buf();
+                    .rescan(model)
+                    .map_err(|reason| anyhow!("{} cannot be launched: {reason}", model.name()))?;
                 Run {
                     request: &request,
                     db: &self.db,
@@ -1110,7 +1134,6 @@ impl Router {
                 Outcome::Cancelled => {
                     return Finish::done("failed", Some("Request cancelled"), None);
                 }
-                // Another login of the same backend can take over a spent account's work.
                 Outcome::RateLimited
                     if account.is_some()
                         && self.config.routing.quota_backoff_seconds > 0
@@ -1129,12 +1152,9 @@ impl Router {
                 .attempts
                 .last()
                 .ok_or_else(|| anyhow!("attempt disappeared from database"))?;
-            // The native editor already consumed its bounded tool/repair budget.
             if model == Backend::Ollama || request.no_failover {
                 return Finish::done(outcome.status(), last.reason.as_deref(), None);
             }
-            // A selected agy failure goes back to the orchestrator. An automatic
-            // route can still recover from an exhausted agy account.
             if model == Backend::Agy
                 && tried.last() == Some(&Backend::Agy)
                 && !(outcome == Outcome::RateLimited
@@ -1162,9 +1182,6 @@ impl Router {
                 };
                 return Finish::done(status, Some(&reason), None);
             }
-            // A broken backend is a hard stop, not a reason to quietly try another one: a
-            // launch failure once rerouted every task to agy for days without anyone noticing.
-            // Only quota (RateLimited) and unfinished work (Incomplete) fail over.
             if matches!(outcome, Outcome::Failed | Outcome::TimedOut) {
                 let attempts = snapshot
                     .attempts
@@ -1187,7 +1204,6 @@ impl Router {
                         "failed"
                     },
                 );
-                // Work an earlier attempt left unfinished stays visible in the status.
                 let status = if remaining.is_some() {
                     Outcome::Incomplete.status()
                 } else {
@@ -1224,9 +1240,6 @@ impl Router {
                 outcome.status()
             };
 
-            // A task the caller pinned to the local model stays there: more local tries, each
-            // told what the last left unfinished, then a stop. Handing it to a cloud CLI would
-            // spend quota the caller chose not to spend.
             if let Some(local) = request.preferred_model.filter(|model| model.is_local()) {
                 let tries = snapshot
                     .attempts
@@ -1289,10 +1302,6 @@ impl Router {
     }
 }
 
-/// One model's usage in Baton's wire shape, whose schema requires a number per window. An
-/// unmeasured window sends its estimate load, clamped, and says `unknown` in its source, so the
-/// viewer keeps working while the number it shows stays inside the range a percentage can take.
-/// `get_usage_report` sends the measurement itself, `null` when there is none.
 fn baton_model(usage: &Usage) -> serde_json::Value {
     let pct = |measured: Option<f64>| measured.unwrap_or_else(|| usage.load.clamp(0.0, 100.0));
     serde_json::json!({
@@ -1311,13 +1320,11 @@ fn baton_model(usage: &Usage) -> serde_json::Value {
     })
 }
 
-/// Where a task runs: in its shared working_dir, or an isolated worktree of it.
 enum Place {
     Shared,
     Isolated(workspace::Workspace),
 }
 
-/// How a task ended, recorded once any isolated changes have merged back.
 struct Finish {
     status: String,
     reason: Option<String>,
@@ -1334,8 +1341,6 @@ impl Finish {
     }
 }
 
-/// Backends a router at `depth` never picks. The orchestrator (0) picks any; a worker routes
-/// to CLIs other than its own; the layer before the last reaches only the local model.
 fn excluded(depth: u8, max_depth: u8, parent: Option<Backend>) -> Vec<Backend> {
     if depth == 0 {
         return Vec::new();
@@ -1364,15 +1369,10 @@ mod depth_tests {
             excluded(2, 3, Some(Backend::Agy)),
             vec![Backend::Codex, Backend::Agy, Backend::Claude]
         );
-        // With two layers, the orchestrator's workers hand off to the local model only.
         assert_eq!(excluded(1, 2, Some(Backend::Codex)).len(), 3);
     }
 }
 
-/// A run pinned to the local model never fails over, so its category steers nothing. Skipping
-/// the classifier there also keeps Ollama from loading a second model beside the local one,
-/// which on a 16 GB machine evicts it or times the classifier out.
-/// How many attempts a task pinned to the local model gets before Santaro stops it.
 const LOCAL_TRIES: usize = 3;
 
 fn local_only(preferred: Option<Backend>) -> bool {

@@ -1,10 +1,3 @@
-//! Real quota readings reported by the backends themselves.
-//!
-//! Local estimates drift: their capacities are guesses. Claude Code streams a
-//! `rate_limit_event` with its five-hour and seven-day utilization, and Codex
-//! writes `rate_limits` into its rollout files. When a reading exists, the
-//! usage report starts from it and adds only the estimates recorded since.
-
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -14,7 +7,6 @@ use std::{
     time::SystemTime,
 };
 
-/// One reading. Percentages are 0–100; resets are Unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Observed {
     pub five_pct: Option<f64>,
@@ -31,7 +23,6 @@ impl Observed {
 
 fn window(value: &Value) -> Option<(f64, Option<i64>)> {
     let utilization = value["utilization"].as_f64()?;
-    // Claude reports a 0–1 fraction.
     let pct = if utilization <= 1.0 {
         utilization * 100.0
     } else {
@@ -40,7 +31,6 @@ fn window(value: &Value) -> Option<(f64, Option<i64>)> {
     Some((pct.clamp(0.0, 100.0), value["resetsAt"].as_i64()))
 }
 
-/// A Claude Code `rate_limit_event` → reading.
 pub fn claude(record: &Value) -> Option<Observed> {
     if record["type"].as_str() != Some("rate_limit_event") {
         return None;
@@ -71,7 +61,6 @@ pub fn claude(record: &Value) -> Option<Observed> {
             _ => {}
         }
     }
-    // A rejected request means the window is full, whatever the last fraction said.
     if info["status"].as_str() == Some("rejected") && info["isUsingOverage"].as_bool() != Some(true)
     {
         match info["rateLimitType"].as_str() {
@@ -83,7 +72,6 @@ pub fn claude(record: &Value) -> Option<Observed> {
     (!observed.is_empty()).then_some(observed)
 }
 
-/// A Codex `rate_limits` object (from a rollout `token_count` event) → reading.
 pub fn codex_limits(limits: &Value) -> Option<Observed> {
     let mut observed = Observed::default();
     for key in ["primary", "secondary"] {
@@ -93,7 +81,6 @@ pub fn codex_limits(limits: &Value) -> Option<Observed> {
         };
         let pct = pct.clamp(0.0, 100.0);
         let reset = limit["resets_at"].as_i64();
-        // Codex labels windows by length: 300 minutes and 10080 minutes.
         if limit["window_minutes"].as_i64().unwrap_or(0) >= 24 * 60 {
             observed.weekly_pct = Some(pct);
             observed.weekly_reset = reset;
@@ -117,7 +104,6 @@ fn read_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The last rate-limit reading in one rollout file, with the time it was written.
 pub fn codex_rollout(path: &Path) -> Option<(i64, Observed)> {
     let text = read_tail(path)?;
     let modified = fs::metadata(path)
@@ -147,7 +133,6 @@ fn newest_dirs(path: &Path, count: usize) -> Vec<PathBuf> {
     entries.into_iter().rev().take(count).collect()
 }
 
-/// Rollout files of the most recent days, newest first.
 fn recent_rollouts(sessions: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for year in newest_dirs(sessions, 2) {
@@ -180,7 +165,6 @@ fn recent_rollouts(sessions: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The newest Codex reading on this machine, from any Codex session.
 pub fn codex_latest(sessions: &Path) -> Option<(i64, Observed)> {
     recent_rollouts(sessions)
         .iter()
@@ -188,7 +172,6 @@ pub fn codex_latest(sessions: &Path) -> Option<(i64, Observed)> {
         .find_map(|path| codex_rollout(path))
 }
 
-/// The reading in the rollout of one Codex thread (`codex exec --json` reports its id).
 pub fn codex_latest_for(sessions: &Path, thread: &str) -> Option<(i64, Observed)> {
     recent_rollouts(sessions)
         .iter()

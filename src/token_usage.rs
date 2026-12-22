@@ -1,8 +1,6 @@
 use crate::config::Backend;
 use serde_json::Value;
 
-// Backends stream newline-delimited JSON. Skip oversized lines without losing
-// the next record, and keep token accounting independent of the saved tail.
 const MAX_LINE: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
@@ -70,7 +68,6 @@ fn tokens(model: Backend, record: &Value) -> Option<u64> {
         Backend::Agy if record["event"] == "result" => {
             record["result"]["usage"]["total_tokens"].as_u64()
         }
-        // One step_finish per model call; each counts the context it read.
         Backend::Opencode if kind == Some("step_finish") => {
             let usage = &record["part"]["tokens"];
             Some(

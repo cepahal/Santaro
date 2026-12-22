@@ -1,8 +1,3 @@
-//! Host integration: detecting MCP Apps support, opening Baton outside an MCP App, and
-//! `santaro install-hosts`.
-//!
-//! Self-contained (std, serde_json, toml_edit, anyhow) so integration tests can include it directly.
-
 #![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
@@ -12,14 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// ---------------------------------------------------------------- capability detection
-
 const UI_KEYS: [&str; 2] = ["io.modelcontextprotocol/ui", "modelcontextprotocol.io/ui"];
 const APP_MIME: &str = "text/html;profile=mcp-app";
 
-/// Whether a client's `initialize` capabilities (as JSON) advertise MCP Apps support:
-/// the `io.modelcontextprotocol/ui` extension, or the same key under `experimental`.
-/// When the entry lists `mimeTypes`, it must include the MCP App profile.
 pub fn supports_apps(capabilities: &Value) -> bool {
     ["extensions", "experimental"].iter().any(|section| {
         UI_KEYS.iter().any(|key| {
@@ -38,8 +28,6 @@ pub fn supports_apps(capabilities: &Value) -> bool {
         })
     })
 }
-
-// ---------------------------------------------------------------- opening a URL
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -66,7 +54,6 @@ pub struct Invocation {
     pub args: Vec<String>,
 }
 
-/// Escapes cmd.exe metacharacters so a URL passes through `cmd /c start` as one argument.
 fn cmd_escape(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for c in url.chars() {
@@ -78,8 +65,6 @@ fn cmd_escape(url: &str) -> String {
     out
 }
 
-/// The OS opener for `url`. On Windows the arguments are meant to be passed raw
-/// (`CommandExt::raw_arg`), since the empty `""` title must reach `start` as typed.
 pub fn opener(os: Os, url: &str) -> Result<Invocation> {
     if url.is_empty()
         || url
@@ -104,7 +89,6 @@ pub fn opener(os: Os, url: &str) -> Result<Invocation> {
     })
 }
 
-/// Baton's own desktop launcher, run with `--sidebar <url>`.
 pub fn desktop_invocation(command: &str, args: &[String], url: &str) -> Invocation {
     let mut args = args.to_vec();
     args.extend(["--sidebar".to_owned(), url.to_owned()]);
@@ -114,7 +98,6 @@ pub fn desktop_invocation(command: &str, args: &[String], url: &str) -> Invocati
     }
 }
 
-/// Starts `invocation` detached with no console window. Does not wait for it.
 pub fn spawn_detached(invocation: &Invocation, os: Os) -> Result<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(&invocation.program);
@@ -128,7 +111,6 @@ pub fn spawn_detached(invocation: &Invocation, os: Os) -> Result<()> {
         } else {
             command.args(&invocation.args);
         }
-        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         command.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     #[cfg(not(windows))]
@@ -147,8 +129,6 @@ pub fn spawn_detached(invocation: &Invocation, os: Os) -> Result<()> {
     });
     Ok(())
 }
-
-// ---------------------------------------------------------------- install-hosts
 
 const MARK_START: &str = "<!-- santaro:build-with-baton:start -->";
 const MARK_END: &str = "<!-- santaro:build-with-baton:end -->";
@@ -178,13 +158,10 @@ If `open_baton` reports an error, tell the user and continue with step 2 anyway.
 
 const DESCRIPTION: &str = "Use when the user says to build or work \"with Baton\": open the Baton sidebar through Santaro, then delegate with route_task and run_local, labelling runs with the baton field.";
 
-/// A single-line, double-quoted YAML scalar (JSON strings are valid YAML).
 fn yaml_quoted(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// `SKILL.md` for Claude Code and Codex: both read `name` and `description` frontmatter.
-/// Codex requires both to be single-line, so the description is a quoted scalar.
 fn skill_md() -> String {
     format!(
         "---\nname: build-with-baton\ndescription: {}\n---\n\n# Build with Baton\n\n{BODY}",
@@ -215,19 +192,15 @@ fn agents_block() -> String {
 pub struct Change {
     pub host: &'static str,
     pub path: PathBuf,
-    /// "created", "updated", "unchanged" or "skipped: <why>"
     pub status: String,
 }
 
 pub struct Env {
     pub home: PathBuf,
-    /// `%APPDATA%` on Windows.
     pub appdata: Option<PathBuf>,
     pub os: Os,
-    /// The Santaro executable the hosts should launch.
     pub exe: PathBuf,
     pub dry_run: bool,
-    /// The `claude` CLI, when installed. Claude Code's own config is only ever changed through it.
     pub claude: Option<PathBuf>,
 }
 
@@ -248,7 +221,6 @@ impl Env {
 const BACKUP_INFIX: &str = ".santaro-bak-";
 const KEEP_BACKUPS: usize = 3;
 
-/// Writes a file readable only by the owner on Unix (configs can hold credentials).
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
@@ -278,7 +250,6 @@ fn backup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keeps only the newest `KEEP_BACKUPS` backups of `path`.
 fn prune_backups(path: &Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
@@ -308,7 +279,6 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     name.push(format!(".santaro-tmp-{}", std::process::id()));
     let temporary = parent.join(name);
     fs::write(&temporary, text)?;
-    // Keep the original file's permissions (e.g. 0600) on the replacement.
     if let Ok(meta) = fs::metadata(path) {
         let _ = fs::set_permissions(&temporary, meta.permissions());
     }
@@ -316,7 +286,6 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes `next` to `path` if it differs, backing up whatever was there.
 fn put(env: &Env, host: &'static str, path: PathBuf, next: &str) -> Result<Change> {
     let current = fs::read_to_string(&path).ok();
     let status = match &current {
@@ -335,7 +304,6 @@ fn put(env: &Env, host: &'static str, path: PathBuf, next: &str) -> Result<Chang
     })
 }
 
-/// Replaces or appends the marked block in a Markdown file, leaving the rest untouched.
 pub fn with_block(existing: &str, block: &str) -> String {
     if let (Some(start), Some(end)) = (existing.find(MARK_START), existing.find(MARK_END))
         && start < end
@@ -364,7 +332,6 @@ fn entry(env: &Env) -> Value {
     Value::Object(entry)
 }
 
-/// Adds `mcpServers.santaro` to a JSON config unless a `santaro` entry exists.
 pub fn json_with_server(existing: Option<&str>, entry: Value) -> Result<Option<String>> {
     let mut root: Value = match existing.map(str::trim).filter(|t| !t.is_empty()) {
         Some(text) => serde_json::from_str(text).context("config is not valid JSON")?,
@@ -385,8 +352,6 @@ pub fn json_with_server(existing: Option<&str>, entry: Value) -> Result<Option<S
     Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
 }
 
-/// Adds `[mcp_servers.santaro]` to a Codex config unless one exists, editing the text in
-/// place so comments and layout survive.
 pub fn toml_with_server(existing: Option<&str>, exe: &Path) -> Result<Option<String>> {
     use toml_edit::{Array, DocumentMut, Item, Table, value};
     let mut doc: DocumentMut = existing
@@ -415,8 +380,6 @@ pub fn toml_with_server(existing: Option<&str>, exe: &Path) -> Result<Option<Str
     Ok(Some(doc.to_string()))
 }
 
-/// Registers Santaro with Claude Code through its own CLI, never by editing `~/.claude.json`
-/// (live state that can hold credentials and is rewritten by running sessions).
 fn register_claude_code(env: &Env) -> Result<Change> {
     use std::process::{Command, Stdio};
     let path = env.home.join(".claude.json");
@@ -492,7 +455,6 @@ fn guarded(host: &'static str, path: &Path, step: impl FnOnce() -> Result<Change
     })
 }
 
-/// Installs "build with Baton" instructions and the Santaro MCP entry for each detected host.
 pub fn install_hosts(env: &Env) -> Vec<Change> {
     let mut out = Vec::new();
     let home = &env.home;

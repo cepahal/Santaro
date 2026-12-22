@@ -1,10 +1,3 @@
-//! `run_local`: shell work for the orchestrator, driven by a small local model.
-//!
-//! The orchestrator (whichever host model drives Santaro: Claude, Codex, or another MCP client) never runs commands itself. It states a
-//! goal, optionally with the exact commands, and a local Ollama model picks and
-//! runs one command at a time, then summarizes. Every step is saved like a
-//! backend attempt (model `local`), so Baton shows the run under My Sessions.
-
 mod editor;
 use crate::{
     classifier::ollama_url,
@@ -28,9 +21,6 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-/// One or two sentences from the local model on how a running task is going,
-/// so the orchestrator can watch work without reading its output. None when the
-/// local model is off or unreachable.
 pub async fn brief(config: &Config, title: &str, digest: &str) -> Option<String> {
     if !config.local.enabled {
         return None;
@@ -54,7 +44,6 @@ const STEP_OUTPUT_TO_MODEL: usize = 4000;
 const STEP_OUTPUT_TO_CALLER: usize = 1500;
 const START_WAIT: Duration = Duration::from_secs(6);
 
-/// Commands the local model may never run, whatever the goal says.
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(\b(format(-volume)?\s+[a-z]:|diskpart|shutdown|restart-computer|stop-computer|",
@@ -72,32 +61,42 @@ static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LocalRequest {
-    /// What the commands should achieve or check, in plain words.
+    #[schemars(description = "What the commands should achieve or check, in plain words.")]
     pub goal: String,
-    /// Absolute path to an existing working directory.
+    #[schemars(description = "Absolute path to an existing working directory.")]
     pub working_dir: PathBuf,
-    /// Exact commands to run in order. Leave empty to let the local model choose.
+    #[schemars(
+        description = "Exact commands to run in order. Leave empty to let the local model choose."
+    )]
     #[serde(default)]
     pub commands: Vec<String>,
-    /// Supply writable project-relative files to use native editing instead of shell mode.
+    #[schemars(
+        description = "Supply writable project-relative files to use native editing instead of shell mode."
+    )]
     #[serde(default)]
     pub files: Vec<String>,
-    /// Read-only inputs for file edits (such as existing tests).
+    #[schemars(description = "Read-only inputs for file edits (such as existing tests).")]
     #[serde(default)]
     pub reads: Vec<String>,
-    /// Trusted verification command for file edits.
+    #[schemars(description = "Trusted verification command for file edits.")]
     pub verify: Option<String>,
-    /// Long-running commands (dev servers) to start in the background before `commands`.
+    #[schemars(
+        description = "Long-running commands (dev servers) to start in the background before `commands`."
+    )]
     #[serde(default)]
     pub background_commands: Vec<String>,
-    /// Upper bound on model-chosen steps (default from config, at most 40).
+    #[schemars(
+        description = "Upper bound on model-chosen steps (default from config, at most 40)."
+    )]
     pub max_steps: Option<u32>,
-    /// Ollama model to drive this run (default `[local].model`). list_models shows what is installed.
+    #[schemars(
+        description = "Ollama model to drive this run (default `[local].model`). list_models shows what is installed."
+    )]
     pub model: Option<String>,
-    /// Start the run and return its task ID for get_task_status polling.
+    #[schemars(description = "Start the run and return its task ID for get_task_status polling.")]
     #[serde(default)]
     pub async_mode: bool,
-    /// Baton labels for this run.
+    #[schemars(description = "Baton labels for this run.")]
     pub baton: Option<BatonContext>,
 }
 
@@ -150,14 +149,8 @@ struct Reply {
     tokens: u64,
 }
 
-/// Sampling for each try of one request. Greedy decoding goes first; small models sometimes
-/// loop on it under a JSON schema (qwen3.5:4b repeated itself until Ollama aborted it, or until
-/// Santaro timed out), so later tries add a repeat penalty and then a little temperature.
 const SAMPLING: [(f64, f64); 3] = [(0.0, 1.0), (0.0, 1.15), (0.6, 1.15)];
-/// A cap on one reply: a decision or summary is short, and a looping model stops here.
 const MAX_REPLY_TOKENS: u32 = 2048;
-/// Loading a model from disk can take minutes on a busy machine; the per-request timeout
-/// is for answers, so the load gets its own, longer one.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTEXT: u32 = 16384;
 
@@ -184,8 +177,6 @@ impl Model {
         })
     }
 
-    /// Loads the model before the first step, so a cold load is not mistaken for a hung
-    /// answer. Uses the same context size as `chat`, or Ollama would load it twice.
     async fn load(&self) -> Result<()> {
         self.client
             .post(self.load_url.clone())
@@ -253,9 +244,7 @@ impl Model {
 
 enum Judgement {
     Ok(String),
-    /// A sampling problem another try may avoid.
     Retry(String),
-    /// Anything else (no such model, server error): retrying would not help.
     Fail(String),
 }
 
@@ -341,7 +330,6 @@ pub fn refusal(command: &str) -> Option<String> {
     })
 }
 
-/// The saved stream: one JSON object per line, read by Baton's `local` parser.
 struct Recorder<'a> {
     db: &'a Db,
     attempt: i64,
@@ -374,7 +362,6 @@ impl Recorder<'_> {
             stderr: &[],
             stdout_bytes: self.all.len() as u64,
             stderr_bytes: 0,
-            // Local work costs no provider quota.
             estimate: 0.0,
             stdout_chunk: &self.pending,
             stderr_chunk: &[],
@@ -401,7 +388,6 @@ impl Local<'_> {
         &self.config.local
     }
 
-    /// Records the task and its attempt; `run` does the work.
     pub fn begin(&self, request: &LocalRequest) -> Result<(String, i64)> {
         ensure!(self.settings().enabled, "run_local is disabled in [local]");
         let task_id = uuid::Uuid::new_v4().to_string();
@@ -516,9 +502,6 @@ impl Local<'_> {
             return Ok((success, summary, reports));
         }
 
-        // The model chooses every step from here, so a missing model is a hard stop with the
-        // installed list rather than a vague HTTP error. (With explicit commands above, it
-        // only writes the summary, and a summary failure is reported in it.)
         editor::preflight(self.config, name, recorder).await?;
 
         model.load().await?;
@@ -564,8 +547,6 @@ impl Local<'_> {
                     return Ok((success, summary, reports));
                 }
                 action @ ("run" | "start") => {
-                    // A model that reruns the command it just ran is stuck; more steps only
-                    // burn time (qwen3.5:4b once ran one Get-Process 25 times).
                     if reports.len() >= 2
                         && reports[reports.len() - 2..]
                             .iter()
@@ -660,7 +641,6 @@ impl Local<'_> {
                 recorder.tokens += reply.tokens;
                 match serde_json::from_str::<Value>(&reply.content) {
                     Ok(value) if value["summary"].is_string() => (
-                        // The model cannot turn a failed command into a success.
                         value["success"].as_bool().unwrap_or(false) && mechanical_success,
                         value["summary"].as_str().unwrap_or_default().to_string(),
                     ),
@@ -788,7 +768,6 @@ impl Local<'_> {
         })
     }
 
-    /// Starts a detached process whose output goes to a log file; returns its pid and first output.
     async fn start(&self, command: &str, dir: &Path, id: &str) -> Result<(Option<u32>, String)> {
         std::fs::create_dir_all(&self.logs)?;
         let log = self
@@ -914,9 +893,6 @@ mod tests {
 
     #[test]
     fn a_looping_or_cut_off_reply_is_retried_and_other_errors_stop() {
-        // The bug: qwen3.5:4b looped on a JSON step at temperature 0. Ollama aborted it (500,
-        // "token repeat limit") or it ran until Santaro's 120 s timeout, and run_local failed
-        // with "operation timed out" instead of trying again.
         let judge = |success: bool, text: &str, json: bool| match super::judge(
             success,
             text,

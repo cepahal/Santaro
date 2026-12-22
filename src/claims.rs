@@ -1,18 +1,3 @@
-//! File claims with leases: the lock and intention system for delegated runs.
-//!
-//! Claims live in the shared state database, so every router process (the
-//! orchestrator's and each worker's) sees the same ones. A claim is one of:
-//!
-//! - `write`: the run will edit this path. One writer per path in the shared tree.
-//! - `read`: the run reads this path; any number may hold one.
-//! - `intent`: the run expects to touch this path later. Never blocks anything;
-//!   overlaps are logged so the orchestrator can plan around them.
-//!
-//! A run whose writes overlap a live writer or reader of the shared tree does not
-//! wait when the directory is a git repository: it gets an isolated worktree
-//! (`isolated` claims) and merges back when done. Claims are leases: a running
-//! task renews them, and a crashed one's expire on their own.
-
 use crate::db::{Db, now};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -36,30 +21,22 @@ impl Mode {
     }
 }
 
-/// What a task asks to claim, as absolute normalized paths.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub writes: Vec<String>,
     pub reads: Vec<String>,
     pub intents: Vec<String>,
-    /// The worker task this one was delegated from. Its claims never block this task: the
-    /// parent waits on it, so waiting on the parent would deadlock both.
     pub parent: Option<String>,
 }
 
 pub enum Decision {
-    /// Claims granted in the shared tree.
     Shared,
-    /// Overlaps a live writer or reader: run in an isolated worktree.
     Isolate { holder: String, path: String },
-    /// Overlaps and cannot isolate (not a git repository): wait.
     Wait { holder: String, path: String },
 }
 
-/// Lowercase forward-slash path without a trailing slash, for overlap checks.
 pub fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
-    // Windows verbatim paths (from canonicalize) name the same file as plain ones.
     let path = path
         .strip_prefix("//?/UNC/")
         .map(|rest| format!("//{rest}"))
@@ -86,7 +63,6 @@ pub fn normalize(path: &str) -> String {
     out.join("/")
 }
 
-/// `file` (relative to `dir`, or absolute) as a claim path.
 pub fn resolve(dir: &Path, file: &str) -> String {
     let file = file.trim();
     let path = Path::new(file);
@@ -99,7 +75,6 @@ pub fn resolve(dir: &Path, file: &str) -> String {
     }
 }
 
-/// Whether two claim paths cover any of the same files.
 pub fn overlaps(a: &str, b: &str) -> bool {
     a == b || b.starts_with(&format!("{a}/")) || a.starts_with(&format!("{b}/"))
 }
@@ -159,7 +134,6 @@ fn log(
     Ok(())
 }
 
-/// Drops expired leases, logging each task whose claims lapsed.
 fn sweep(connection: &Connection, time: i64) -> Result<()> {
     let mut query = connection.prepare(
         "SELECT task_id, group_concat(path, char(10)) FROM claims WHERE expires <= ?1 GROUP BY task_id",
@@ -201,8 +175,6 @@ fn live(connection: &Connection, exclude: &str) -> Result<Vec<(String, String, M
 }
 
 impl Db {
-    /// Decides and, unless the task must wait, grants its claims in one step.
-    /// Call under the admission lock so two routers never grant the same path.
     pub fn claim(
         &self,
         task: &str,
@@ -217,7 +189,6 @@ impl Db {
         if let Some(parent) = &request.parent {
             others.retain(|(holder, ..)| holder != parent);
         }
-        // Only the shared tree can collide physically; isolated runs meet at merge time.
         let blocker = request.writes.iter().find_map(|mine| {
             others
                 .iter()
@@ -243,7 +214,6 @@ impl Db {
             Some(_) => true,
             None => false,
         };
-        // Soft intents never block; they warn both sides of a likely collision.
         let mine = request
             .writes
             .iter()
@@ -299,7 +269,6 @@ impl Db {
         })
     }
 
-    /// Extends a running task's leases.
     pub fn renew_claims(&self, task: &str, lease: u64) -> Result<()> {
         self.connection()?.execute(
             "UPDATE claims SET expires = ?2 WHERE task_id = ?1",
@@ -317,7 +286,6 @@ impl Db {
         Ok(())
     }
 
-    /// Whether any live writer or reader other than `task` holds one of `paths` in the shared tree.
     pub fn shared_holder(&self, task: &str, paths: &[String]) -> Result<Option<String>> {
         let connection = self.connection()?;
         sweep(&connection, now())?;
@@ -341,7 +309,6 @@ impl Db {
         log(&*self.connection()?, task, event, paths, detail)
     }
 
-    /// Live claims and recent claim events, for Baton and list_claims.
     pub fn claims_snapshot(connection: &Connection, events: u32) -> Result<serde_json::Value> {
         let time = now();
         let mut query = connection.prepare(
@@ -433,7 +400,6 @@ mod tests {
             db.claim("c", &writes(&["/r/src"]), true, 60).unwrap(),
             Decision::Isolate { .. }
         ));
-        // An isolated writer does not block the shared tree.
         assert!(matches!(
             db.claim("d", &writes(&["/r/lib"]), true, 60).unwrap(),
             Decision::Shared
@@ -493,7 +459,6 @@ mod tests {
             db.claim("child", &child, false, 60).unwrap(),
             Decision::Shared
         ));
-        // Anyone else still waits for both.
         assert!(matches!(
             db.claim("other", &writes(&["/r/a"]), false, 60).unwrap(),
             Decision::Wait { .. }

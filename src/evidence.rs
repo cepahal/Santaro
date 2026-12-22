@@ -1,4 +1,3 @@
-//! Check for a real content change, even outside a Git checkout or in a dirty tree.
 use crate::{config::Config, router::RouteRequest};
 use anyhow::{Context, Result, ensure};
 use std::{

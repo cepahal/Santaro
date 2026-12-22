@@ -1,11 +1,7 @@
-//! Short readings of a backend's saved output, so the orchestrator never has to
-//! read raw stream-json: the final answer, what it is doing now, and any errors.
-
 use crate::db::{AttemptStatus, TaskStatus};
 use serde::Serialize;
 use serde_json::Value;
 
-/// Longest final answer handed back; the rest stays in the database.
 pub const ANSWER_LIMIT: usize = 3000;
 const ACTIVITY_LIMIT: usize = 240;
 const ERROR_LIMIT: usize = 3;
@@ -34,7 +30,6 @@ pub struct TaskDigest {
     pub elapsed_seconds: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The latest attempt; earlier ones only by model and status.
     pub latest: Option<AttemptDigest>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub earlier_attempts: Vec<String>,
@@ -78,7 +73,6 @@ pub fn attempt(attempt: &AttemptStatus) -> AttemptDigest {
         }
     }
     let answer = reading.answer.or_else(|| {
-        // Plain-text output (the local model, or an unknown format): its tail.
         (!attempt.stdout.trim_start().starts_with('{') && attempt.status != "running")
             .then(|| tail(attempt.stdout.trim(), ANSWER_LIMIT))
             .filter(|text| !text.is_empty())
@@ -103,7 +97,6 @@ struct Reading {
     errors: Vec<String>,
 }
 
-/// Reads stream-json from Claude, Codex or agy. Unknown lines are ignored.
 fn read(stdout: &str) -> Reading {
     let mut reading = Reading::default();
     let mut errors = Vec::new();
@@ -111,7 +104,6 @@ fn read(stdout: &str) -> Reading {
         let Ok(record) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
-        // Claude
         match record["type"].as_str() {
             Some("result") => {
                 if let Some(text) = record["result"].as_str() {
@@ -153,7 +145,6 @@ fn read(stdout: &str) -> Reading {
                     }
                 }
             }
-            // Codex
             Some("item.completed") | Some("item.started") => {
                 let item = &record["item"];
                 match item["type"].as_str() {
@@ -198,7 +189,6 @@ fn read(stdout: &str) -> Reading {
             }
             _ => {}
         }
-        // agy
         match record["event"].as_str() {
             Some("result") => {
                 if let Some(text) = record["result"]["response"].as_str() {
@@ -266,7 +256,6 @@ fn looks_like_error(line: &str) -> bool {
         && !lower.contains("0 error")
 }
 
-/// At most `limit` bytes, cut on a character boundary, with a marker.
 pub fn clip(text: &str, limit: usize) -> String {
     let text = text.replace('\n', " ");
     if text.len() <= limit {
@@ -282,7 +271,6 @@ fn tail(text: &str, limit: usize) -> String {
     format!("…{}", &text[text.ceil_char_boundary(text.len() - limit)..])
 }
 
-/// Keeps the start and the end of a long answer: the summary and the status marker.
 fn tail_keep_start(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();

@@ -1,19 +1,11 @@
-//! Whether this running build matches the source checkout it was built from.
-//!
-//! The version lives in `docs/version.md` (and `Cargo.toml`, kept equal by a test). Every tool
-//! result re-reads the checkout's file, so a `git pull` that moves the version is noticed by
-//! routers already running, and the calling model is told in the result itself.
-
 use std::path::{Path, PathBuf};
 
-/// The version compiled into this binary.
 pub const RUNNING: &str = env!("CARGO_PKG_VERSION");
 
 fn checkout() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The first `x.y.z` line of a version.md.
 pub fn parse(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| {
         let parts: Vec<&str> = line.split('.').collect();
@@ -24,13 +16,11 @@ pub fn parse(text: &str) -> Option<&str> {
     })
 }
 
-/// A warning for the calling model when the build and the checkout disagree, or `None`.
 pub fn warning() -> Option<String> {
     check(&checkout(), RUNNING)
 }
 
 pub fn check(repo: &Path, running: &str) -> Option<String> {
-    // A binary copied away from its source has no checkout to compare with.
     if !repo.join("Cargo.toml").is_file() {
         return None;
     }

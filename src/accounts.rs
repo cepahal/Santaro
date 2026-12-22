@@ -1,8 +1,3 @@
-//! Several logins for one CLI. Each account is a home folder (Codex: CODEX_HOME,
-//! Claude: CLAUDE_CONFIG_DIR) with its own quota. Santaro picks the account
-//! with the most headroom, cools down only an account that hits its limit, and
-//! treats the backend as available while any account is.
-
 use crate::{
     config::{Account, Backend, BackendConfig},
     db::Db,
@@ -14,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The environment variable that points a CLI at an account's home.
 pub fn home_var(model: Backend) -> Option<&'static str> {
     match model {
         Backend::Codex => Some("CODEX_HOME"),
@@ -23,12 +17,10 @@ pub fn home_var(model: Backend) -> Option<&'static str> {
     }
 }
 
-/// The quota key for one account, kept apart from the backend's own row.
 pub fn key(model: Backend, account: &Account) -> String {
     format!("{}@{}", model.name(), account.name)
 }
 
-/// One account's standing: its latest quota reading and whether it is cooling down.
 #[derive(Clone)]
 pub struct Standing {
     pub reading: Option<Observed>,
@@ -36,7 +28,6 @@ pub struct Standing {
 }
 
 impl Standing {
-    /// The tighter of the live five-hour and weekly readings, 0 when unknown.
     pub fn used_pct(&self, time: i64) -> f64 {
         let Some(reading) = &self.reading else {
             return 0.0;
@@ -56,7 +47,6 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    /// Codex writes its rate limits into every rollout under the account's home.
     fn reading(&self, model: Backend, account: &Account) -> Option<Observed> {
         if model != Backend::Codex {
             return None;
@@ -99,7 +89,6 @@ impl Accounts {
             .collect()
     }
 
-    /// The available account with the most headroom.
     pub fn choose<'a>(
         &self,
         db: &Db,
@@ -130,7 +119,6 @@ mod tests {
             }),
             cooldown_until: None,
         };
-        // The weekly window reset at 50, so only the five-hour reading counts.
         assert_eq!(standing.used_pct(100), 20.0);
         assert_eq!(standing.used_pct(10), 90.0);
     }

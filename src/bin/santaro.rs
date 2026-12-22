@@ -1,19 +1,3 @@
-//! `santaro`: the launcher MCP hosts run. It keeps the host's stdio connection open and runs
-//! `santaro-router` behind it, swapping in a new build as soon as one lands.
-//!
-//! The worker runs directly from the installation directory. Stop the host before updating locked Windows files.
-//! - The launcher watches that exe. When a new build has settled it starts the new router,
-//!   replays the host's `initialize` handshake to it, and sends new requests there.
-//! - Requests already running on the old router finish there (a long route_task is not cut
-//!   off); the old router exits once it has none left.
-//! - The host gets `notifications/tools/list_changed`, so new or changed tools show up.
-//!
-//! A new build that fails to start is a hard stop for the swap: the old router keeps serving and
-//! the host gets an error log message saying why. A router that dies on its own is restarted
-//! once; a second crash in a row ends the launcher with the error.
-//!
-//! The launcher itself changes rarely. Rebuilding it still needs a host restart.
-
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -30,7 +14,6 @@ use tokio::{
 };
 
 const POLL: Duration = Duration::from_millis(1000);
-/// A build counts as finished once the exe has not changed for this long.
 const SETTLE: Duration = Duration::from_millis(1500);
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
@@ -38,7 +21,6 @@ fn log(message: &str) {
     eprintln!("[santaro launcher] {message}");
 }
 
-/// The router exe to run: `SANTARO_WORKER`, else `santaro-router` next to this launcher.
 fn worker_path(me: &Path) -> anyhow::Result<PathBuf> {
     if let Some(path) = env::var_os("SANTARO_WORKER") {
         return Ok(PathBuf::from(path));
@@ -56,12 +38,9 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Where a message goes back to the host from, and which router owns an id.
 #[derive(Default)]
 struct Routes {
-    /// Host request id (as JSON text) → router generation that is answering it.
     host_requests: HashMap<String, u64>,
-    /// Router-initiated request id → generation, so the host's reply goes back to it.
     router_requests: HashMap<String, u64>,
 }
 
@@ -73,19 +52,15 @@ struct Worker {
 
 struct State {
     current: Option<Worker>,
-    /// Routers being drained after a swap: they finish what they started, then exit.
     draining: Vec<Worker>,
     routes: Routes,
-    /// The host's `initialize` request and `initialized` notification, replayed to new routers.
     initialize: Option<Value>,
     initialized: Option<Value>,
     out: mpsc::UnboundedSender<String>,
 }
 
 enum Event {
-    /// A line from a router's stdout.
     Line(u64, String),
-    /// A router's stdout closed.
     Exited(u64),
 }
 
@@ -151,7 +126,6 @@ fn notify_host(state: &State, level: &str, text: &str) {
     let _ = state.out.send(message.to_string());
 }
 
-/// Starts a router and replays the handshake; returns once it answered `initialize`.
 async fn start_router(
     state: &Arc<Mutex<State>>,
     worker: &Path,
@@ -185,7 +159,6 @@ async fn start_router(
     Ok(router)
 }
 
-/// Lets drained routers with nothing left to answer exit: closing stdin ends an MCP server.
 async fn retire_idle(state: &Arc<Mutex<State>>) {
     let mut guard = state.lock().await;
     let State {
@@ -222,7 +195,6 @@ async fn retire_idle(state: &Arc<Mutex<State>>) {
     }
 }
 
-/// This launcher's own path.
 static LAUNCHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 #[tokio::main]
@@ -259,7 +231,6 @@ async fn main() -> anyhow::Result<()> {
         out: out_tx,
     }));
 
-    // Router → host.
     {
         let state = state.clone();
         let handshakes = handshakes.clone();
@@ -291,7 +262,6 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(key) = &key {
                                 guard.routes.host_requests.remove(key);
                             }
-                            // Advertise tools.listChanged so hosts refetch tools after a swap.
                             if let Some(tools) = message
                                 .pointer_mut("/result/capabilities")
                                 .and_then(Value::as_object_mut)
@@ -317,7 +287,6 @@ async fn main() -> anyhow::Result<()> {
                         }
                         let mut guard = state.lock().await;
                         guard.draining.retain(|w| w.generation != generation);
-                        // Fail what the dead router was answering, so the host is not left waiting.
                         let lost: Vec<String> = guard
                             .routes
                             .host_requests
@@ -351,7 +320,6 @@ async fn main() -> anyhow::Result<()> {
                         drop(guard);
                         log(&format!("router {generation} exited; restarting it"));
                         let next = generation + 1000;
-                        // In its own task: the handshake reply arrives through this very loop.
                         let (state, worker, events_tx, handshakes) = (
                             state.clone(),
                             worker.clone(),
@@ -381,7 +349,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Build watcher: swap in each new router build.
     {
         let state = state.clone();
         let handshakes = handshakes.clone();
@@ -398,7 +365,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 tokio::time::sleep(SETTLE).await;
                 if stamp(&worker) != seen {
-                    continue; // still being written
+                    continue;
                 }
                 running = seen;
                 generation += 1;
@@ -437,7 +404,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Host → router.
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -451,7 +417,6 @@ async fn main() -> anyhow::Result<()> {
         } else if method == Some("notifications/initialized") {
             guard.initialized = Some(message.clone());
         }
-        // Pick the router: replies and cancellations go to whoever owns the id.
         let owner = if is_response(&message) {
             id_key(&message).and_then(|key| guard.routes.router_requests.remove(&key))
         } else if method == Some("notifications/cancelled") {
@@ -492,7 +457,6 @@ async fn main() -> anyhow::Result<()> {
             None => {}
         }
     }
-    // Host closed stdin: shut the routers down with it.
     let mut guard = state.lock().await;
     if let Some(mut router) = guard.current.take() {
         let _ = router.child.start_kill();

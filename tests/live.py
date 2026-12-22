@@ -39,7 +39,6 @@ def fixture(task, work):
     (work / "check.py").write_text(
         f"from {name} import transform\nassert transform({values}) == "
         f"{[x*k+bias for x in values if x%2]}\nprint('ok')\n")
-    # Keep these cases in the test process, outside the worker's files and prompt.
     held_out = [[], [-999999999, 0, 2, 8], [-9, -9, 9], random.sample(range(-5000, 5001), 70)]
     check = f"from {name} import transform\n" + "\n".join(
         f"assert transform({xs}) == {[x*k+bias for x in xs if x%2]}" for xs in held_out)
@@ -58,7 +57,6 @@ def run(binary, root, case, task):
     command = [binary, "delegate", "--dir", work, "--prompt-file", prompt,
                "--model", "ollama", "--files", files, "--verify", f"python {test}"]
     if task == "slugify":
-        # Check output as well as exit status, so a partial solution gets feedback.
         (work / "verify.py").write_text(
             "import subprocess,sys\n"
             "output = subprocess.check_output([sys.executable,'test_textutil.py'])\n"
@@ -76,11 +74,10 @@ def run(binary, root, case, task):
     env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep)
                                   if not shutil.which("opencode", path=p))
     if task == "auto":
-        # No model or category hint. Hide provider executables from this isolated
-        # process to exercise stock classification + automatic local selection.
         idx = command.index("--model")
         del command[idx:idx+2]
-        env.update(ProgramFiles=str(root), LOCALAPPDATA=str(root / "AppData/Local"),
+        env.update(SANTARO_CODEX_STORE_LOOKUP="off", BATON_CODEX_BINARY="",
+                   LOCALAPPDATA=str(root / "AppData/Local"),
                    npm_config_prefix=str(root / "npm"))
         env["PATH"] = os.pathsep.join(
             p for p in env["PATH"].split(os.pathsep)
@@ -180,8 +177,6 @@ if __name__ == "__main__":
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--cloud", nargs="+", choices=["auto", "agy", "claude", "codex", "relay", "relay-off"])
     args = parser.parse_args()
-    # Python's private Windows mkdtemp ACL excludes sandbox identities. Use
-    # ordinary inherited project permissions for the sandbox integration test.
     if args.cloud:
         root = Path(tempfile.gettempdir()) / ("santaro-cloud-" + os.urandom(8).hex())
         root.mkdir()

@@ -1,6 +1,3 @@
-# Copy to ~/.config/santaro/config.toml or set SANTARO_CONFIG.
-# On Windows, use native .exe files and TOML literal strings for paths.
-# state_dir = '/absolute/alternate/state/directory'
 extra_path = []
 
 [routing]
@@ -12,6 +9,7 @@ checkpoint_seconds = 2
 failure_backoff_seconds = 120
 quota_backoff_seconds = 18000
 output_bytes_per_stream = 65536
+worker_context_tokens = 250000
 
 [classifier]
 enabled = true
@@ -19,9 +17,6 @@ endpoint = "http://127.0.0.1:11434"
 model = "qwen3.5:0.8b"
 timeout_ms = 60000
 
-# Capacities and weights are placeholders in local estimate units.
-# Tune to observed use with calibrate_usage.
-# Native Ollama editing and run_local command execution.
 [local]
 enabled = true
 model = "qwen3.5:4b"
@@ -29,10 +24,6 @@ timeout_ms = 120000
 max_steps = 14
 command_timeout_seconds = 300
 
-# run_commands = false: the CLI's permission mode (acceptEdits / accept-edits /
-# approvals) cannot run shell commands unattended, so Santaro tells it to make
-# file changes only and list the commands for run_local. Set it to true only
-# after giving the CLI args that allow commands.
 [backends.codex]
 binary = "auto"
 args = ["exec", "-c", "features.unified_exec=false", "-c", "approval_policy=\"never\"", "-c", "sandbox_workspace_write.network_access=true", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", "-"]
@@ -64,23 +55,3 @@ weekly_capacity = 300
 turn_weight = 1
 byte_weight = 0.00025
 second_weight = 0.01
-
-# Several Codex logins: Santaro runs each task on the account with the most
-# headroom (from that account's own rate-limit readings) and moves to the next
-# when one hits its limit. Log each one in once:
-#   $env:CODEX_HOME = 'C:\Users\you\.codex-work'; codex login
-# [[backends.codex.accounts]]
-# name = "personal"
-# home = 'C:\Users\you\.codex'
-# [[backends.codex.accounts]]
-# name = "work"
-# home = 'C:\Users\you\.codex-work'
-#
-# [routing] worker_delegation (default true) lets delegated runs delegate again,
-# up to max_depth layers (default 3): a layer-1 CLI routes to a different CLI,
-# which routes only to the local Ollama model, which routes nowhere. Claude
-# gets Santaro's MCP tools; Codex and agy use `santaro-router delegate`.
-# claim_lease_seconds (default 90) is how long a file claim outlives a crashed run.
-
-# Local edits use Ollama directly. No OpenCode config or model variant is needed.
-# "opencode" remains an alias unless you explicitly configure [backends.opencode].

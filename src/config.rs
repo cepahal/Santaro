@@ -9,9 +9,9 @@ pub enum Backend {
     Codex,
     Agy,
     Claude,
-    /// opencode running a local model (e.g. qwen3.5:4b through Ollama).
+    #[schemars(description = "opencode running a local model (e.g. qwen3.5:4b through Ollama).")]
     Opencode,
-    /// Native file editing through the local Ollama HTTP API.
+    #[schemars(description = "Native file editing through the local Ollama HTTP API.")]
     Ollama,
 }
 
@@ -38,7 +38,6 @@ impl Backend {
         Self::ALL.into_iter().find(|model| model.name() == name)
     }
 
-    /// A local model: free to run, so never quota-gated or penalized.
     pub const fn is_local(self) -> bool {
         matches!(self, Self::Opencode | Self::Ollama)
     }
@@ -63,16 +62,11 @@ pub struct Config {
     pub backends: Backends,
 }
 
-/// Where `list_models` looks for local models besides Ollama.
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscoveryConfig {
-    /// Folders scanned for loose `.gguf` files. Empty means the home folder (two levels),
-    /// `~/models`, and LM Studio's model folders.
     pub model_dirs: Vec<PathBuf>,
-    /// Extra OpenAI-compatible loopback servers (`url` is the `/v1` base).
     pub openai: Vec<OpenAiServerConfig>,
-    /// Also query every loopback provider in `~/.config/opencode/opencode.json`.
     pub opencode_providers: bool,
 }
 
@@ -93,15 +87,12 @@ pub struct OpenAiServerConfig {
     pub api_key: Option<String>,
 }
 
-/// The local model that runs shell commands for the orchestrator (`run_local`).
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
     pub enabled: bool,
-    /// Loopback Ollama URL. Defaults to the classifier's endpoint.
     pub endpoint: Option<String>,
     pub model: String,
-    /// Deadline for one model reply.
     pub timeout_ms: u64,
     pub max_steps: u32,
     pub command_timeout_seconds: u64,
@@ -133,13 +124,10 @@ pub struct Routing {
     pub failure_backoff_seconds: u64,
     pub quota_backoff_seconds: u64,
     pub output_bytes_per_stream: usize,
-    /// Give delegated runs Santaro tools so they can hand subtasks to other backends.
     pub worker_delegation: bool,
     pub codex_relay: bool,
-    /// Delegation layers below the orchestrator, 1 to 3. With 3, a layer-1 CLI can route to
-    /// another CLI, which can route to the local model (opencode), which routes nowhere.
     pub max_depth: u8,
-    /// Seconds a file claim lives without a heartbeat. A crashed run's claims expire after this.
+    pub worker_context_tokens: u64,
     pub claim_lease_seconds: u64,
 }
 
@@ -157,6 +145,7 @@ impl Default for Routing {
             worker_delegation: true,
             codex_relay: true,
             max_depth: 3,
+            worker_context_tokens: 250_000,
             claim_lease_seconds: 90,
         }
     }
@@ -188,7 +177,6 @@ pub struct Backends {
     pub codex: BackendConfig,
     pub agy: BackendConfig,
     pub claude: BackendConfig,
-    /// Optional: opencode with a local model, e.g. qwen3.5:4b through Ollama.
     #[serde(default)]
     pub opencode: Option<BackendConfig>,
 }
@@ -200,8 +188,6 @@ pub struct BackendConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub stdin_prompt: bool,
-    /// Whether this CLI's permission mode lets it run shell commands unattended.
-    /// When false, delegated prompts say so and ask for the commands to run instead.
     #[serde(default = "yes")]
     pub run_commands: bool,
     pub five_hour_capacity: f64,
@@ -212,8 +198,6 @@ pub struct BackendConfig {
     pub byte_weight: f64,
     #[serde(default = "second_weight")]
     pub second_weight: f64,
-    /// Separate logins for this CLI (Codex: CODEX_HOME, Claude: CLAUDE_CONFIG_DIR). Santaro runs
-    /// each task on the account with the most headroom and moves on when one hits its limit.
     #[serde(default)]
     pub accounts: Vec<Account>,
 }
@@ -221,9 +205,7 @@ pub struct BackendConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
-    /// Short label, unique per backend.
     pub name: String,
-    /// The folder this account's CLI keeps its login in.
     pub home: PathBuf,
 }
 
@@ -240,9 +222,6 @@ fn second_weight() -> f64 {
     0.01
 }
 
-/// `SANTARO_CONFIG` always wins. The pre-rename settings (`LLM_ROUTER_CONFIG`, then
-/// ~/.config/llm-router-mcp) apply only while no ~/.config/santaro config exists: a host
-/// entry left over from the old name once kept a whole machine on a stale config.
 fn choose_path(
     santaro_env: Option<PathBuf>,
     legacy_env: Option<PathBuf>,
@@ -266,8 +245,6 @@ pub fn custom_model(name: &str) -> bool {
     name.to_ascii_lowercase().contains("-santaro")
 }
 
-// The DB uses the same quota accounting interface for every backend. Native
-// Ollama has no process, accounts, or billable usage.
 static LOCAL_USAGE: std::sync::LazyLock<BackendConfig> =
     std::sync::LazyLock::new(|| BackendConfig {
         binary: PathBuf::new(),
@@ -289,7 +266,6 @@ impl BackendConfig {
 }
 
 impl Config {
-    /// The config file this process reads: `SANTARO_CONFIG`, else ~/.config/santaro.
     pub fn path() -> Result<PathBuf> {
         let home = home()?;
         Ok(choose_path(
@@ -300,14 +276,11 @@ impl Config {
         ))
     }
 
-    /// A legacy setting (`LLM_ROUTER_CONFIG`, ~/.config/llm-router-mcp) that `path` passed
-    /// over because a Santaro config exists, so the log can name the file being ignored.
     pub fn ignored_legacy_path() -> Option<PathBuf> {
         let legacy = env::var_os("LLM_ROUTER_CONFIG").map(PathBuf::from)?;
         (env::var_os("SANTARO_CONFIG").is_none() && Self::path().ok()? != legacy).then_some(legacy)
     }
 
-    /// The config path for an error message, naming SANTARO_CONFIG when that chose it.
     pub fn path_hint() -> String {
         let source = if env::var_os("SANTARO_CONFIG").is_some() {
             " (set by SANTARO_CONFIG)"
@@ -395,7 +368,6 @@ impl Config {
         }
     }
 
-    /// The backends this config sets up. Routing only ever picks from these.
     pub fn models(&self) -> Vec<Backend> {
         Backend::ALL
             .into_iter()
@@ -460,6 +432,10 @@ impl Config {
             (1..=3).contains(&self.routing.max_depth)
                 && (15..=3600).contains(&self.routing.claim_lease_seconds),
             "max_depth must be 1 to 3 and claim_lease_seconds 15 to 3600"
+        );
+        ensure!(
+            (100_000..=250_000).contains(&self.routing.worker_context_tokens),
+            "worker_context_tokens must be 100000 to 250000"
         );
         let routing = &self.routing;
         ensure!(
@@ -581,8 +557,6 @@ mod tests {
 
     #[test]
     fn a_santaro_config_beats_the_pre_rename_settings() {
-        // The bug: a host entry still setting LLM_ROUTER_CONFIG kept Santaro on an old
-        // config that sent opencode to a 35B model, though ~/.config/santaro existed.
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("santaro.toml");
         let legacy = dir.path().join("legacy.toml");
@@ -595,7 +569,6 @@ mod tests {
                 legacy.clone(),
             )
         };
-        // No Santaro config yet: the old settings still work.
         assert_eq!(
             choose(None, legacy_env.clone()),
             legacy_env.clone().unwrap()

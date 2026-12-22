@@ -1,14 +1,3 @@
-//! Finding the local models this machine can run.
-//!
-//! Three sources, each reported, never skipped quietly:
-//! - Ollama (`/api/tags` on the classifier's endpoint).
-//! - OpenAI-compatible loopback servers: `[discovery].openai` entries, plus every provider in
-//!   opencode's config whose `baseURL` is loopback (Magnitude registers itself there).
-//! - Loose `.gguf` files under `[discovery].model_dirs` that no server offers yet.
-//!
-//! A source that cannot be read lands in `errors` with the reason, so a stopped server or a
-//! typo'd URL shows up instead of looking like "no models".
-
 use crate::{classifier::ollama_url, config::Config};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -21,11 +10,8 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Model {
-    /// The name to pass to the server that runs it (`run_local`'s `model` for Ollama).
     pub name: String,
-    /// `ollama`, `openai:<base url>`, or `file`.
     pub source: String,
-    /// Whether a running server offers it. A `file` model is found but not served.
     pub served: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -40,7 +26,6 @@ pub struct Model {
 #[derive(Debug, Default, Serialize)]
 pub struct Inventory {
     pub models: Vec<Model>,
-    /// Sources that could not be read, with why.
     pub errors: Vec<String>,
 }
 
@@ -54,7 +39,6 @@ impl Inventory {
     }
 }
 
-/// Ollama names compare loosely: `qwen3.5` means `qwen3.5:latest`.
 pub fn same_ollama_model(a: &str, b: &str) -> bool {
     let full = |name: &str| {
         if name.contains(':') {
@@ -66,7 +50,6 @@ pub fn same_ollama_model(a: &str, b: &str) -> bool {
     full(a) == full(b)
 }
 
-/// Fails unless Ollama serves `model`, naming what it does serve.
 pub fn require_ollama(inventory: &Inventory, model: &str, setting: &str) -> Result<()> {
     let names = inventory.ollama_names();
     if names.iter().any(|name| same_ollama_model(name, model)) {
@@ -88,7 +71,7 @@ pub fn require_ollama(inventory: &Inventory, model: &str, setting: &str) -> Resu
     )
 }
 
-fn client(timeout: Duration) -> Result<reqwest::Client> {
+pub(crate) fn client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -167,7 +150,6 @@ pub struct OpenAiServer {
     pub name: String,
     pub url: String,
     pub api_key: Option<String>,
-    /// Display names by model id, from opencode's config.
     pub labels: Vec<(String, String)>,
 }
 
@@ -204,7 +186,6 @@ fn openai_servers(config: &Config, errors: &mut Vec<String>) -> Vec<OpenAiServer
     servers
 }
 
-/// Loopback OpenAI-compatible providers in an opencode config.
 pub fn opencode_providers(text: &str) -> Result<Vec<OpenAiServer>> {
     let config: Value = serde_json::from_str(text)?;
     let Some(providers) = config["provider"].as_object() else {
@@ -281,7 +262,7 @@ async fn openai(http: &reqwest::Client, server: &OpenAiServer) -> Result<Vec<Mod
         .collect())
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -302,7 +283,6 @@ fn model_dirs(config: &Config) -> Vec<PathBuf> {
     ]
 }
 
-/// Folders a model never lives in, skipped so scanning a home directory stays fast.
 const SKIP: &[&str] = &[
     "appdata",
     "node_modules",
@@ -331,7 +311,6 @@ pub fn gguf_files(dir: &Path, depth: u32, found: &mut Vec<Model>) {
             }
         } else if kind.is_file()
             && name.ends_with(".gguf")
-            // Split weights: list the first part only.
             && !(name.contains("-of-") && !name.contains("00001-of-"))
             && !found
                 .iter()

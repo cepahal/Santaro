@@ -2,6 +2,8 @@ use crate::token_usage::TokenCounter;
 use crate::{
     config::{Backend, Config, prompt_prefix},
     db::{Checkpoint, Db, now},
+    flow::{self, Chain, Layer},
+    keegan::{self, Access, Keegan},
     observed::{self, Observed},
 };
 use anyhow::{Context, Result};
@@ -19,7 +21,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Told to a backend whose permission mode cannot run commands unattended.
 pub const NO_COMMANDS: &str = "\n\nThis CLI runs unattended without permission to run shell commands, so do not try to run any (no tests, installs, builds, docker, or servers). Make the code and file changes only. In your final answer, list under \"Commands to verify\" the exact commands the orchestrator should run, in order. Report SANTARO_STATUS: COMPLETE when the requested file changes are done.";
 
 static QUOTA_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
@@ -99,8 +100,6 @@ pub struct Run<'a> {
     pub request: &'a crate::router::RouteRequest,
     pub db: &'a Db,
     pub config: &'a Config,
-    /// The executable to launch, resolved by `locate`. It is the configured `binary` unless that
-    /// path no longer exists and a working CLI was found elsewhere.
     pub binary: &'a Path,
     pub child_path: &'a OsStr,
     pub model: Backend,
@@ -109,17 +108,12 @@ pub struct Run<'a> {
     pub working_dir: &'a Path,
     pub progress: &'a watch::Sender<Option<Progress>>,
     pub cancel: &'a CancellationToken,
-    /// Set for runs that may hand subtasks to the next delegation layer.
     pub worker: Option<&'a WorkerLink>,
-    /// The login to run under, when the backend has several.
     pub account: Option<&'a crate::config::Account>,
-    /// The shared directory, when this run works in an isolated worktree of it.
     pub isolated_from: Option<&'a Path>,
-    /// Model for the backend CLI's model flag; set only when this backend was the preferred one.
     pub model_name: Option<&'a str>,
 }
 
-/// Accepts only `[A-Za-z0-9._:/-]`, 1 to 128 characters.
 pub fn validate_model_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.len() > 128
@@ -132,7 +126,6 @@ pub fn validate_model_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Adds the backend's model flag; agy has none.
 fn model_args(model: Backend, name: &str, args: &mut Vec<String>) {
     match model {
         Backend::Codex => {
@@ -147,10 +140,6 @@ fn model_args(model: Backend, name: &str, args: &mut Vec<String>) {
     }
 }
 
-/// Inline opencode config that keeps every request of a run on the model Santaro chose.
-/// `-m` sets only the main model: opencode's side requests (session titles, summaries) use
-/// `small_model`, which otherwise falls back to the first provider in opencode.json, e.g. a
-/// 35B model on another server that then loads into memory or refuses the connection.
 fn opencode_pin(args: &[String]) -> Option<String> {
     let model = args
         .windows(2)
@@ -160,23 +149,60 @@ fn opencode_pin(args: &[String]) -> Option<String> {
     Some(serde_json::json!({ "model": model, "small_model": model }).to_string())
 }
 
-/// Who a delegated worker is, so its own Santaro calls link back to it in Baton.
 pub struct WorkerLink {
     pub task_id: String,
     pub orchestrator_id: Option<String>,
-    /// This run's delegation layer: 1 for a task the orchestrator routed.
     pub depth: u8,
     pub max_depth: u8,
+    pub chain: Option<Chain>,
 }
 
 impl WorkerLink {
-    /// Whether this run may delegate at all: the last layer only works.
-    pub fn delegates(&self) -> bool {
-        self.depth < self.max_depth
+    pub fn delegates(&self, model: Backend) -> bool {
+        match &self.chain {
+            Some(chain) => chain.target(self.depth, model).is_some(),
+            None => self.depth < self.max_depth,
+        }
     }
 
-    /// Who this worker's own subtasks may go to.
+    fn layers(&self) -> usize {
+        self.chain
+            .as_ref()
+            .map_or(usize::from(self.max_depth), Chain::layers)
+    }
+
+    fn below(&self, model: Backend) -> Layer {
+        let local = Layer {
+            backend: Backend::Ollama,
+            model: None,
+        };
+        match &self.chain {
+            Some(chain) => chain.target(self.depth, model).cloned().unwrap_or(local),
+            None => local,
+        }
+    }
+
     fn targets(&self, model: Backend) -> String {
+        if let Some(chain) = &self.chain {
+            let below = self.below(model);
+            let size = if below.backend.is_local() {
+                "the local model, which is small: give it one concrete, well-specified piece of work and list every file it edits in `files`, because it can write nothing else"
+            } else {
+                "the next agent in the flow"
+            };
+            let fallback = chain
+                .open(self.depth)
+                .into_iter()
+                .filter(|layer| **layer != below && layer.backend.is_local())
+                .map(|layer| {
+                    format!(
+                        "; small mechanical pieces may also go to {}",
+                        layer.describe()
+                    )
+                })
+                .collect::<String>();
+            return format!("{size} ({}){fallback}", below.describe());
+        }
         if self.depth + 1 >= self.max_depth {
             "the local model only (preferred_model=\"ollama\"; it cannot delegate further)".into()
         } else {
@@ -195,39 +221,42 @@ impl WorkerLink {
 
 const SHARED_RULES: &str = "List the files each subtask edits in `files`, files it only reads in `reads`, and files it may touch later in `intents`; Santaro leases those claims, runs overlapping writers in isolated worktrees and merges them back, and reports a `conflict` status when a merge needs a person. Your own run stays responsible for the result: check what subtasks return before you report COMPLETE.";
 
-/// Told to a worker that has its own Santaro tools.
-fn worker_tools(model: Backend, worker: &WorkerLink, working_dir: &Path) -> String {
-    let layer = format!(
-        "You are delegation layer {} of {}. Hand self-contained subtasks (research, boilerplate, a separate file) to {}.",
+fn worker_tools(
+    model: Backend,
+    worker: &WorkerLink,
+    working_dir: &Path,
+    run_commands: bool,
+) -> String {
+    let brief = format!(
+        "## You can delegate\n\nYou are layer {} of {} in this task's delegation flow, and there is an agent below you: {}. Use it. Before you start, split the task and hand it every self-contained part (a separate file, tests, boilerplate, mechanical edits, lookups); keep design decisions and review for yourself.",
         worker.depth,
-        worker.max_depth,
+        worker.layers(),
         worker.targets(model)
     );
-    if model == Backend::Codex {
-        // `codex exec` cancels MCP tool calls it cannot get approved, and its sandbox stops
-        // anything its shell starts from launching programs. So Codex calls `delegate`, which
-        // hands the subtask to this router's relay to run outside the sandbox, on the local model.
+    let how = if matches!(model, Backend::Codex | Backend::Agy) {
         let exe = router_exe().display().to_string();
         let dir = working_dir.display();
-        return format!(
-            "\n\nYou are delegation layer {} of {}. Hand self-contained subtasks (tests, boilerplate, a separate file) to the exact next-layer local model named in your task prompt. From your shell, write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> --model <ollama|opencode> --model-name <next-layer-model> [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON. The local model is small: give it one concrete, well-specified piece of work with exact file names. {SHARED_RULES}",
-            worker.depth, worker.max_depth
-        );
-    }
-    if model == Backend::Agy {
-        // `delegate` is a router subcommand, so agy calls the router build itself.
-        let exe = router_exe().display().to_string();
-        let dir = working_dir.display();
-        return format!(
-            "\n\n{layer} Delegate from your shell: write the subtask to a file, then run `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> [--model ollama|codex|claude] [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It blocks until the subtask finishes and prints its digest as JSON. {SHARED_RULES}"
-        );
-    }
-    format!(
-        "\n\nYou have Santaro MCP tools. {layer} Use route_task (async_mode=true, then wait_for_tasks), and send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes. {SHARED_RULES}"
-    )
+        let flags = if model == Backend::Codex || worker.chain.is_some() {
+            worker.below(model).flags()
+        } else {
+            "[--model ollama|codex|claude]".into()
+        };
+        format!(
+            "To delegate, write the subtask to a file, then run from your shell: `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> {flags} [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON."
+        )
+    } else {
+        let checks = if run_commands {
+            " Send verification commands (tests, builds, typecheck) to run_local, which a cheap local model runs and summarizes."
+        } else {
+            ""
+        };
+        format!(
+            "To delegate, use your Santaro MCP tools: route_task (async_mode=true), then wait_for_tasks.{checks}"
+        )
+    };
+    format!("{brief} {how} {SHARED_RULES}\n\n## Your task\n\n")
 }
 
-/// The router build a worker's shell runs for `delegate`.
 fn router_exe() -> std::path::PathBuf {
     std::env::var_os("SANTARO_LAUNCHER")
         .map(|launcher| {
@@ -242,9 +271,7 @@ fn router_exe() -> std::path::PathBuf {
         .unwrap_or_else(|| "santaro-router".into())
 }
 
-/// Told to a run that works in an isolated worktree.
 fn isolation_note() -> &'static str {
-    // The shared folder's path is left out on purpose: models that see it write there.
     "\n\nOther agents are editing the same files at the same time, so you work in a private copy of the project: your current working directory. Read and edit files only inside it, using paths under it, never another copy of the project. When you finish, Santaro merges your changes back; do not commit."
 }
 
@@ -284,26 +311,35 @@ impl Run<'_> {
             (stdout.length, stderr.length, estimate)
         };
         let with_tools;
-        let keegan = crate::discovery::keegan_hint(self.working_dir).unwrap_or_default();
-        let delegating = self
-            .worker
-            .filter(|worker| worker.delegates() && backend.run_commands && !self.request.read_only);
+        let delegating = self.worker.filter(|worker| {
+            worker.delegates(self.model)
+                && (backend.run_commands || self.model == Backend::Claude)
+                && !self.request.read_only
+        });
+        let knowledge = Keegan::for_dir(&self.request.working_dir);
+        let keegan = match &knowledge {
+            Some(keegan) => {
+                keegan_note(keegan, self.model, backend.run_commands, self.prompt).await
+            }
+            None => String::new(),
+        };
         let isolated = self.isolated_from;
         let prompt = if delegating.is_some() || isolated.is_some() || !keegan.is_empty() {
             let tools = delegating
-                .map(|worker| worker_tools(self.model, worker, self.working_dir))
+                .map(|worker| {
+                    worker_tools(self.model, worker, self.working_dir, backend.run_commands)
+                })
                 .unwrap_or_default();
             let isolation = if isolated.is_some() {
                 isolation_note()
             } else {
                 ""
             };
-            with_tools = format!("{prompt}{isolation}{tools}{keegan}");
+            with_tools = format!("{tools}{prompt}{isolation}{keegan}");
             &with_tools
         } else {
             prompt
         };
-        // Small local models lose track of where they are: say it plainly.
         let with_place;
         let prompt = if self.model.is_local() {
             with_place = format!(
@@ -322,13 +358,33 @@ impl Run<'_> {
                 None => arg.clone(),
             })
             .collect();
-        if let Some(worker) = delegating {
-            worker_args(self.model, worker, &mut args);
+        let cap = routing.worker_context_tokens;
+        if self.model == Backend::Claude {
+            claude_args(
+                delegating,
+                knowledge.as_ref(),
+                backend.run_commands,
+                &mut args,
+            );
+        }
+        if self.model == Backend::Codex && args.iter().any(|arg| arg == "exec") {
+            let home = self
+                .account
+                .map(|account| account.home.clone())
+                .or_else(codex_home);
+            let mut extra = vec![
+                "--config".to_owned(),
+                format!("model_auto_compact_token_limit={cap}"),
+            ];
+            if let Some(keegan) = &knowledge {
+                extra.extend(keegan.codex_args(home.as_deref()));
+            }
+            let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
+            args.splice(at..at, extra);
         }
         if let Some(name) = self.model_name {
             model_args(self.model, name, &mut args);
         }
-        // opencode otherwise resolves its project from its own state, not the working directory.
         if self.model == Backend::Opencode && !args.iter().any(|arg| arg == "--dir") {
             let at = usize::from(args.first().is_some_and(|arg| arg == "run"));
             args.splice(
@@ -336,8 +392,6 @@ impl Run<'_> {
                 ["--dir".to_string(), self.working_dir.display().to_string()],
             );
         }
-        // agy and Codex delegate through `santaro-router delegate`, which reads who it is from
-        // the environment it inherits. Codex's goes to a relay that runs it outside the sandbox.
         let relay = match delegating.filter(|_| self.model == Backend::Codex && routing.codex_relay)
         {
             Some(worker) => Some(
@@ -369,11 +423,8 @@ impl Run<'_> {
             command
                 .args(&args)
                 .current_dir(self.working_dir)
-                // Some CLIs (opencode) take their project from an inherited PWD over the real cwd.
                 .env("PWD", self.working_dir);
             if self.model == Backend::Codex {
-                // The app's registered Core process has package identity. A separate
-                // codex exec process must initialize its own workspace sandbox.
                 command
                     .env_remove("CODEX_WINDOWS_REGISTERED_CORE")
                     .env_remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY")
@@ -386,6 +437,10 @@ impl Run<'_> {
                 command.env(key, value);
             }
             command.env("PATH", self.child_path);
+            command.env_remove(flow::RECEIPT_VAR);
+            if self.model == Backend::Claude {
+                command.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cap.to_string());
+            }
             if let Some(pin) = (self.model == Backend::Opencode)
                 .then(|| opencode_pin(&args))
                 .flatten()
@@ -415,7 +470,6 @@ impl Run<'_> {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                // Name the path. "os error 3" on its own sent people hunting for a quota bug.
                 let reason = format!(
                     "Could not launch {} at {}: {error}. Check [backends.{}].binary in the Santaro config.",
                     self.model.name(),
@@ -461,8 +515,6 @@ impl Run<'_> {
         let mut terminal: Option<(Outcome, String)> = None;
         let mut rate_grace = None;
         let mut killed = false;
-        // Set when the CLI exits: how long its pipes may still drain. A grandchild it left
-        // running (Codex's Windows sandbox does) can hold them open until the run times out.
         let mut drain: Option<Instant> = None;
         let mut deadline = started + Duration::from_secs(routing.timeout_seconds);
         let interval = Duration::from_secs(routing.checkpoint_seconds);
@@ -494,6 +546,13 @@ impl Run<'_> {
                             tokens.push(self.model, chunk);
                             rate_limit = inspector.push(self.model, chunk);
                             stdout.push(chunk, false);
+                            if inspector.context > cap && terminal.is_none() {
+                                terminal = Some((Outcome::Incomplete, format!(
+                                    "Stopped at the {cap}-token context cap ({} in context). Split this into smaller tasks.",
+                                    inspector.context
+                                )));
+                                deadline = Instant::now();
+                            }
                         }
                         Err(error) => {
                             stdout_open = false;
@@ -521,7 +580,6 @@ impl Run<'_> {
                         }
                     }
                 }
-                // The leader alone: the job's own wait also waits for every process the CLI left.
                 result = child.inner_mut().inner_mut().wait(), if exit.is_none() && !killed => {
                     match result {
                         Ok(status) => {
@@ -683,7 +741,6 @@ impl Run<'_> {
             reason
         };
         let cooldown = match outcome {
-            // Only this account is spent; the router decides when the whole backend is.
             Outcome::RateLimited if self.account.is_some() => {
                 let account = self.account.expect("checked");
                 self.db.set_cooldown(
@@ -714,7 +771,6 @@ impl Run<'_> {
             reason.as_deref(),
             cooldown,
         )?;
-        // An account's reading lives under its own home; the backend row stays pooled.
         if self.account.is_none()
             && let Some(reading) = self.reading(&inspector)
         {
@@ -723,7 +779,6 @@ impl Run<'_> {
         Ok(outcome)
     }
 
-    /// The backend's own quota reading from this run, if it reported one.
     fn reading(&self, inspector: &StdoutInspector) -> Option<Observed> {
         match self.model {
             Backend::Claude => inspector.observed.clone(),
@@ -737,7 +792,6 @@ impl Run<'_> {
     }
 }
 
-/// The environment a worker's own Santaro server runs with.
 fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
     let mut env = vec![
         ("SANTARO_WORKER_TASK".to_string(), worker.task_id.clone()),
@@ -747,7 +801,6 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
     if let Some(id) = &worker.orchestrator_id {
         env.push(("SANTARO_ORCHESTRATOR_ID".into(), id.clone()));
     }
-    // The worker's router reads the config this one chose, not whatever the variables say.
     if let Ok(path) = crate::config::Config::path()
         && path.is_file()
     {
@@ -765,32 +818,92 @@ fn worker_env(model: Backend, worker: &WorkerLink) -> Vec<(String, String)> {
             env.push((key.into(), value));
         }
     }
+    if let Some(chain) = &worker.chain {
+        env.push((flow::CHAIN_VAR.into(), chain.text()));
+    }
     env
 }
 
-/// Adds this router as an MCP server to a Claude command line; Codex and agy get none.
-fn worker_args(model: Backend, worker: &WorkerLink, args: &mut Vec<String>) {
-    let Ok(exe) = crate::discovery::launcher_exe() else {
-        return;
-    };
-    let exe = exe.to_string_lossy().into_owned();
-    let env = worker_env(model, worker);
-    match model {
-        Backend::Claude => {
-            let env: serde_json::Map<String, Value> = env
-                .into_iter()
-                .map(|(key, value)| (key, Value::String(value)))
-                .collect();
-            let config =
-                serde_json::json!({ "mcpServers": { "santaro": { "command": exe, "env": env } } });
-            args.push("--mcp-config".into());
-            args.push(config.to_string());
-        }
-        Backend::Agy | Backend::Codex | Backend::Opencode | Backend::Ollama => {}
+const DELEGATION_TOOLS: [&str; 5] = [
+    "route_task",
+    "wait_for_tasks",
+    "get_task_status",
+    "cancel_task",
+    "list_claims",
+];
+
+fn claude_args(
+    worker: Option<&WorkerLink>,
+    keegan: Option<&Keegan>,
+    run_commands: bool,
+    args: &mut Vec<String>,
+) {
+    let mut servers = serde_json::Map::new();
+    let mut allowed = Vec::new();
+    if let Some(worker) = worker
+        && let Ok(exe) = crate::discovery::launcher_exe()
+    {
+        let env: serde_json::Map<String, Value> = worker_env(Backend::Claude, worker)
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        servers.insert(
+            "santaro".into(),
+            serde_json::json!({ "command": exe.to_string_lossy(), "env": env }),
+        );
+        allowed.extend(
+            DELEGATION_TOOLS
+                .iter()
+                .chain(run_commands.then_some(&"run_local"))
+                .map(|tool| format!("mcp__santaro__{tool}")),
+        );
+    }
+    if let Some(server) = keegan.and_then(Keegan::claude_server) {
+        servers.insert(keegan::SERVER.into(), server);
+        allowed.extend(keegan::claude_read_tools());
+    }
+    if !servers.is_empty() {
+        args.push("--mcp-config".into());
+        args.push(serde_json::json!({ "mcpServers": servers }).to_string());
+        args.push("--allowedTools".into());
+        args.push(allowed.join(","));
+    }
+    if keegan.is_some() {
+        let config = user_home().map(|home| home.join(".claude.json"));
+        args.push("--disallowedTools".into());
+        args.push(keegan::claude_write_tools(config.as_deref()).join(","));
     }
 }
 
-/// How long a CLI's output pipes may stay open after the CLI itself exited.
+fn user_home() -> Option<std::path::PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(Into::into)
+}
+
+pub(crate) fn codex_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(Into::into)
+        .or_else(|| user_home().map(|home| home.join(".codex")))
+}
+
+async fn keegan_note(keegan: &Keegan, model: Backend, run_commands: bool, task: &str) -> String {
+    if matches!(model, Backend::Codex | Backend::Claude) {
+        return keegan.hint(&Access::Tool);
+    }
+    if run_commands && model == Backend::Agy {
+        return keegan.hint(&Access::Shell);
+    }
+    if keegan.project().is_none() {
+        return String::new();
+    }
+    match keegan.lookup(task).await {
+        Ok(answer) => keegan.hint(&Access::Answer(answer)),
+        Err(error) => {
+            tracing::warn!(%error, "Keegan lookup failed");
+            keegan.hint(&Access::Answer(format!("(the lookup failed: {error:#})")))
+        }
+    }
+}
+
 const PIPE_DRAIN: Duration = Duration::from_secs(2);
 
 const MAX_EVENT_LINE: usize = 2 * 1024 * 1024;
@@ -804,13 +917,12 @@ struct StdoutInspector {
     skip_line: bool,
     final_answer: Option<String>,
     has_denied_actions: bool,
-    /// Commands or tools the backend's permission layer refused, for the reason text.
     denials: Vec<String>,
     observed: Option<Observed>,
     thread_id: Option<String>,
     stderr_tail: String,
-    /// opencode streams a reply as text parts; the last message's parts are the answer.
     opencode_message: Option<String>,
+    context: u64,
 }
 
 impl StdoutInspector {
@@ -829,7 +941,6 @@ impl StdoutInspector {
                 .ceil_char_boundary(self.stderr_tail.len() - 8 * 1024);
             self.stderr_tail.drain(..cut);
         }
-        // Codex and agy report refused approvals only on stderr.
         if self.stderr_tail.contains("approval request failed")
             || self.stderr_tail.contains("headless mode cannot prompt")
         {
@@ -837,7 +948,6 @@ impl StdoutInspector {
         }
     }
 
-    /// One line naming what was refused and what to do about it.
     fn denial_summary(&self, model: Backend) -> Option<String> {
         if self.denials.is_empty() && !self.has_denied_actions {
             return None;
@@ -891,6 +1001,12 @@ impl StdoutInspector {
     }
 
     fn extract_completion(&mut self, model: Backend, record: &Value) {
+        if model == Backend::Agy {
+            let usage = &record["step_update"]["usage"];
+            let held = usage["input_tokens"].as_u64().unwrap_or(0)
+                + usage["cache_read_tokens"].as_u64().unwrap_or(0);
+            self.context = self.context.max(held);
+        }
         match model {
             Backend::Claude if record["type"].as_str() == Some("rate_limit_event") => {
                 if let Some(reading) = observed::claude(record) {
@@ -952,8 +1068,6 @@ impl StdoutInspector {
                     self.has_denied_actions = true;
                 }
             }
-            // Each step is a new message. A last step with no text (qwen3.5:4b read a file and
-            // stopped) must leave an empty answer, not the "I'll help you" of an earlier step.
             Backend::Opencode if record["type"].as_str() == Some("step_start") => {
                 let message = record["part"]["messageID"].as_str().map(str::to_string);
                 if message != self.opencode_message {
@@ -989,7 +1103,6 @@ impl StdoutInspector {
 fn is_quota_event(model: Backend, record: &Value) -> bool {
     match model {
         Backend::Claude => match record["type"].as_str() {
-            // "allowed_warning" still allows the request, and overage keeps a rejected one going.
             Some("rate_limit_event") => {
                 let info = &record["rate_limit_info"];
                 info["status"].as_str() == Some("rejected")
@@ -1014,7 +1127,6 @@ fn is_quota_event(model: Backend, record: &Value) -> bool {
                     .as_str()
                     .is_some_and(|s| s != "SUCCESS") =>
             {
-                // Only the error fields: the result also carries the assistant's response.
                 ["status", "error", "message"].iter().any(|key| {
                     QUOTA_MESSAGE.is_match(record["result"][*key].to_string().as_bytes())
                 })
@@ -1034,8 +1146,6 @@ fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> 
     if answer.is_empty() {
         return Some("Backend produced an empty final answer".into());
     }
-    // Backends often wrap the marker in Markdown. The last one wins, because an
-    // answer can quote the marker before giving its verdict.
     let decoration = |c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_');
     let marker = answer
         .lines()
@@ -1060,7 +1170,6 @@ fn classify_completion(final_answer: Option<&str>, has_denied_actions: bool) -> 
             if details.is_empty() {
                 return Some("Backend reported SANTARO_STATUS: INCOMPLETE".into());
             }
-            // The details go into the next prompt, which can be a command-line argument.
             details.truncate(details.floor_char_boundary(MAX_REASON));
             return Some(details);
         }
@@ -1129,7 +1238,6 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        // The last flag wins, as a model_name override is appended after the config's own.
         assert_eq!(
             pinned,
             serde_json::json!({"model": "ollama/b", "small_model": "ollama/b"})
@@ -1208,7 +1316,6 @@ mod tests {
     fn only_error_fields_of_real_events_report_quota() {
         use serde_json::json;
         let words = "429 rate-limit usage limit quota exceeded resource_exhausted";
-        // agy streams its own prose as text_delta while it reads or writes this source.
         assert!(!is_quota(
             Backend::Agy,
             json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": words}}),
