@@ -505,6 +505,34 @@ impl Router {
             }))
     }
 
+    pub fn why_not_ready(&self, model: Backend) -> Result<String> {
+        if let Err(missing) = self.binary(model) {
+            return Ok(missing);
+        }
+        let time = now();
+        let threshold = self.config.routing.weekly_threshold_pct;
+        let name = model.name();
+        let Some(usage) = self
+            .usage(time)?
+            .into_iter()
+            .find(|usage| usage.model == model)
+        else {
+            return Ok(format!("{name} is not tracked"));
+        };
+        Ok(if let Some(until) = usage.cooldown_until_unix {
+            format!(
+                "{name} is cooling down for {} more minutes",
+                (until - time) / 60 + 1
+            )
+        } else if let Some(pct) = usage.weekly_pct.filter(|pct| *pct >= threshold) {
+            format!(
+                "{name} is at {pct:.0}% of its weekly limit, over the {threshold:.0}% threshold"
+            )
+        } else {
+            format!("{name} is at its five-hour limit")
+        })
+    }
+
     fn launchable(&self, model: Backend) -> bool {
         model == Backend::Ollama && self.config.local.enabled || self.binary(model).is_ok()
     }

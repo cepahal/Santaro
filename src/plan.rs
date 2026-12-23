@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::LazyLock, time::Duration};
 
 const BROAD_CHARS: usize = 600;
+const SEVERAL_STEPS: usize = 3;
 const TASK_CHARS: usize = 6000;
 const SMALLEST_WORKER_BYTES: u64 = 1_500_000_000;
 const SMALL_TIERS: [&str; 7] = ["haiku", "luna", "mini", "nano", "lite", "spark", "tiny"];
@@ -33,6 +34,11 @@ Task: Explain how caching works here. -> study";
 static BROAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(whole|entire|every|everywhere|across|codebase|flaky|intermittent(ly)?|randomly|investigate|audit|architecture|migrat(e|ion)|refactor|redesign|bug|debug(ging)?|crash(es|ed|ing)?|broken|failing|regression|race condition|memory leak|not working|does nothing|find (out )?why)\b")
         .expect("valid breadth regex")
+});
+
+static MANY_PARTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\b(port|convert|rewrite|rebuild|overhaul|translate|upgrade|integrate)\b|\b(all|both|each of) (the |of the |my )?(\d+|two|three|four|five|windows|screens|pages|files|modules)\b|\b(create|build|make|design|implement|add|write)\b[^.\n]{0,60}\b(app|application|dashboard|system|website|service|pipeline|executable|extension|engine)\b)")
+        .expect("valid multi-part regex")
 });
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -132,7 +138,14 @@ fn resolved(agent: &Agent) -> Agent {
 }
 
 fn broad(task: &str) -> bool {
-    task.chars().count() > BROAD_CHARS || BROAD.is_match(task)
+    task.chars().count() > BROAD_CHARS
+        || BROAD.is_match(task)
+        || MANY_PARTS.is_match(task)
+        || task
+            .split(['.', ';', '\n'])
+            .filter(|part| part.split_whitespace().count() > 2)
+            .count()
+            >= SEVERAL_STEPS
 }
 
 fn ranked<'a>(workers: &'a [Agent], orchestrator: &Agent, kind: Kind) -> Vec<&'a Agent> {
@@ -219,7 +232,7 @@ pub async fn make(router: &Router, request: Request) -> Result<Plan> {
     let question = format!("Task: {task} ->");
     if local.is_some() {
         let lead = resolved(&request.orchestrator);
-        if small(&lead) {
+        if small(&lead) && !broad(&request.task) {
             let name = lead.model.unwrap_or(lead.id);
             return Ok(Plan::new(
                 None,
@@ -256,6 +269,7 @@ pub async fn make(router: &Router, request: Request) -> Result<Plan> {
         Kind::Study => "study",
     };
     let mut chosen = None;
+    let mut blocked: Vec<String> = Vec::new();
     for agent in ranked(&request.workers, &request.orchestrator, kind) {
         if local.is_some() && small(&resolved(agent)) {
             continue;
@@ -263,9 +277,16 @@ pub async fn make(router: &Router, request: Request) -> Result<Plan> {
         let passes_on = local.is_none()
             || agent.backend == Backend::Claude
             || router.config().backend(agent.backend).run_commands;
-        if passes_on && router.ready(agent.backend)? {
+        if !passes_on {
+            continue;
+        }
+        if router.ready(agent.backend)? {
             chosen = Some(agent.clone());
             break;
+        }
+        let why = router.why_not_ready(agent.backend)?;
+        if !blocked.contains(&why) {
+            blocked.push(why);
         }
     }
     match (chosen, local) {
@@ -279,8 +300,14 @@ pub async fn make(router: &Router, request: Request) -> Result<Plan> {
             None,
             Some(local),
             Some(kind),
-            "No capable cloud agent is available to sit in the middle, so only the local agent is added"
-                .into(),
+            if blocked.is_empty() {
+                "No capable cloud agent is selected to sit in the middle, so only the local agent is added".into()
+            } else {
+                format!(
+                    "No agent can sit in the middle ({}), so only the local agent is added",
+                    blocked.join("; ")
+                )
+            },
         )),
         (None, None) => bail!(
             "Automatic delegation found no agent to delegate to: select another agent in Baton's settings or enable [local] in Santaro"
@@ -356,7 +383,21 @@ mod tests {
             assert!(broad(task), "{task}");
         }
         assert!(broad(&"word ".repeat(200)));
-        assert!(!broad("Fix the typo in README.md."));
+        for task in [
+            "Port this app to typescript. All 3 windows need to keep working.",
+            "Create a lightweight dashboard for me to add projects manually.",
+            "Add a login system to the app.",
+            "Rename the button. Then move it to the sidebar. Then update its tooltip text.",
+        ] {
+            assert!(broad(task), "{task}");
+        }
+        for task in [
+            "Fix the typo in README.md.",
+            "Change one setting value in a config file.",
+            "Add one small function to a file.",
+        ] {
+            assert!(!broad(task), "{task}");
+        }
     }
 
     #[test]

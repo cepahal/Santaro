@@ -1,4 +1,5 @@
 mod editor;
+mod syntax;
 use crate::{
     classifier::ollama_url,
     config::{Config, LocalConfig},

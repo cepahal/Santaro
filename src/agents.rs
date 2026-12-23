@@ -39,22 +39,82 @@ fn agent(backend: Backend, model: Option<&str>, label: String, efforts: &[&str])
     }
 }
 
-fn claude() -> Vec<Agent> {
-    [
-        ("haiku", "Haiku", &["low", "medium", "high"][..]),
-        ("sonnet", "Sonnet", &["low", "medium", "high", "xhigh"][..]),
-        (
-            "opus",
-            "Opus",
-            &["low", "medium", "high", "xhigh", "max"][..],
-        ),
-    ]
-    .into_iter()
-    .map(|(model, name, efforts)| {
+fn claude(catalog: &str) -> Result<Vec<Agent>> {
+    let catalog: Value = serde_json::from_str(catalog)?;
+    let config = &catalog["catalog"]["config"];
+    let models = config["models"].as_array().context("no models array")?;
+    let aliases = config["provider_alias_targets"]
+        .as_object()
+        .context("no model aliases")?;
+    let mut agents = Vec::new();
+    for model in models {
+        let Some(id) = model["id"].as_str() else {
+            continue;
+        };
+        let Some((alias, _)) = aliases
+            .iter()
+            .find(|(_, target)| target["default"].as_str() == Some(id))
+        else {
+            continue;
+        };
+        if model["disabled"] == true {
+            continue;
+        }
+        let efforts: Vec<&str> = model["runtime"]["effort_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let efforts = if efforts.is_empty() {
+            vec!["default"]
+        } else {
+            efforts
+        };
+        let name = model["name"].as_str().unwrap_or(id);
         let label = format!("Claude Code \u{b7} {name}");
-        agent(Backend::Claude, Some(model), label, efforts)
-    })
-    .collect()
+        agents.push(agent(Backend::Claude, Some(alias), label, &efforts));
+    }
+    anyhow::ensure!(!agents.is_empty(), "it lists no usable model");
+    Ok(agents)
+}
+
+fn newest_claude_catalog(directory: &Path) -> Result<String> {
+    let mut newest: Option<(u64, String)> = None;
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if !name.is_some_and(|name| name.ends_with("-cc.json")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let fetched = serde_json::from_str::<Value>(&text)?["fetchedAt"]
+            .as_u64()
+            .unwrap_or(0);
+        if newest.as_ref().is_none_or(|(at, _)| fetched > *at) {
+            newest = Some((fetched, text));
+        }
+    }
+    newest
+        .map(|(_, text)| text)
+        .context("no model catalog file")
+}
+
+fn account_claude_models() -> Result<Vec<Agent>> {
+    let directory = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| models::home().map(|home| home.join(".claude")))
+        .context("home directory unavailable")?
+        .join("cache/model-catalog");
+    newest_claude_catalog(&directory)
+        .and_then(|catalog| claude(&catalog))
+        .with_context(|| {
+            format!(
+                "reading the Claude Code model list in {}; run `claude` once while signed in",
+                directory.display()
+            )
+        })
 }
 
 fn codex(cache: &str) -> Result<Vec<Agent>> {
@@ -173,7 +233,7 @@ pub async fn list(config: &Config) -> Result<Listing> {
         let found = binary
             .map_err(anyhow::Error::msg)
             .and_then(|_| match backend {
-                Backend::Claude => Ok(claude()),
+                Backend::Claude => account_claude_models(),
                 Backend::Codex => account_codex_models(crate::runner::codex_home().as_deref()),
                 Backend::Agy => {
                     let settings = models::home()
@@ -198,6 +258,38 @@ pub async fn list(config: &Config) -> Result<Listing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_models_are_whatever_each_alias_points_at_in_the_catalog() {
+        let catalog = r#"{"catalog":{"config":{
+            "models":[
+                {"id":"claude-newer-9","name":"Newer 9","runtime":{"effort_levels":["low","max"]}},
+                {"id":"claude-old-1","name":"Old 1"},
+                {"id":"claude-small-2","name":"Small 2"}
+            ],
+            "provider_alias_targets":{
+                "newer":{"default":"claude-newer-9"},
+                "small":{"default":"claude-small-2"}
+            }}}}"#;
+        assert_eq!(
+            claude(catalog).unwrap(),
+            [
+                agent(
+                    Backend::Claude,
+                    Some("newer"),
+                    "Claude Code \u{b7} Newer 9".into(),
+                    &["low", "max"],
+                ),
+                agent(
+                    Backend::Claude,
+                    Some("small"),
+                    "Claude Code \u{b7} Small 2".into(),
+                    &["default"],
+                ),
+            ]
+        );
+        assert!(claude("{}").is_err());
+    }
 
     #[test]
     fn codex_lists_only_visible_models_in_account_order() {

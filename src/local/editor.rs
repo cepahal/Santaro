@@ -1,4 +1,4 @@
-use super::{Model, Recorder, tail, verify};
+use super::{Model, Recorder, syntax, tail, verify};
 use crate::{
     config::{Backend, Config},
     evidence::{self, Snapshot},
@@ -235,6 +235,13 @@ impl Tools<'_> {
                     content.to_owned()
                 };
                 ensure!(!text.is_empty(), "Refused empty file");
+                if let Err(error) = syntax::check(&path, &text)
+                    && self
+                        .read(name)
+                        .map_or(true, |before| syntax::check(&path, &before).is_ok())
+                {
+                    bail!("Nothing was saved: the new content has a syntax error.\n{error}");
+                }
                 let parent = path.parent().context("No parent directory")?;
                 fs::create_dir_all(parent)?;
                 let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
