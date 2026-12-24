@@ -97,6 +97,7 @@ pub struct LocalConfig {
     pub max_steps: u32,
     pub command_timeout_seconds: u64,
     pub output_bytes: usize,
+    pub trace_dir: Option<PathBuf>,
 }
 
 impl Default for LocalConfig {
@@ -109,6 +110,7 @@ impl Default for LocalConfig {
             max_steps: 14,
             command_timeout_seconds: 300,
             output_bytes: 65_536,
+            trace_dir: None,
         }
     }
 }

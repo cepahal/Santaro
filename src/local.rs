@@ -143,6 +143,7 @@ struct Model {
     url: reqwest::Url,
     load_url: reqwest::Url,
     name: String,
+    trace: Option<PathBuf>,
 }
 
 struct Reply {
@@ -175,7 +176,31 @@ impl Model {
             url: ollama_url(&endpoint, "api/chat")?,
             load_url: ollama_url(&endpoint, "api/generate")?,
             name: name.unwrap_or(&local.model).to_owned(),
+            trace: local
+                .trace_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()))),
         })
+    }
+
+    fn save_turn(&self, messages: &[Value], schema: Option<&Value>, reply: &str) -> Result<()> {
+        use std::io::Write;
+        let Some(path) = &self.trace else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let turn = json!({
+            "model": self.name, "messages": messages, "format": schema, "reply": reply,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("Could not write the trace {}", path.display()))?;
+        writeln!(file, "{turn}")?;
+        Ok(())
     }
 
     async fn load(&self) -> Result<()> {
@@ -227,7 +252,10 @@ impl Model {
             tokens += parsed["prompt_eval_count"].as_u64().unwrap_or(0)
                 + parsed["eval_count"].as_u64().unwrap_or(0);
             match judge(status.is_success(), &text, &parsed, schema.is_some()) {
-                Judgement::Ok(content) => return Ok(Reply { content, tokens }),
+                Judgement::Ok(content) => {
+                    self.save_turn(messages, schema.as_ref(), &content)?;
+                    return Ok(Reply { content, tokens });
+                }
                 Judgement::Retry(problem) => problems.push(problem),
                 Judgement::Fail(problem) => {
                     anyhow::bail!("Ollama {} returned {status}: {problem}", self.name)
@@ -891,6 +919,28 @@ fn mechanical(reports: &[StepReport]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_turns_are_saved_only_when_a_trace_folder_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let messages = [json!({"role": "user", "content": "Add é"})];
+        let quiet = Model::new(&config, None).unwrap();
+        quiet.save_turn(&messages, None, "{}").unwrap();
+        config.local.trace_dir = Some(dir.path().join("traces"));
+        let model = Model::new(&config, None).unwrap();
+        model.save_turn(&messages, None, "one").unwrap();
+        model.save_turn(&messages, None, "two").unwrap();
+        let text = std::fs::read_to_string(model.trace.unwrap()).unwrap();
+        let turns: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["messages"][0]["content"], "Add é");
+        assert_eq!(turns[1]["reply"], "two");
+        assert!(quiet.trace.is_none());
+    }
 
     #[test]
     fn a_looping_or_cut_off_reply_is_retried_and_other_errors_stop() {

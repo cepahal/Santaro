@@ -1,4 +1,10 @@
-use crate::{config::Backend, flow::Layer, models, router::Router};
+use crate::{
+    classifier::{WORK, work_question},
+    config::Backend,
+    flow::Layer,
+    models,
+    router::Router,
+};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -14,22 +20,20 @@ const CAPABLE_LOCAL_BILLIONS: f32 = 14.0;
 static SIZE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)b(?:$|[^a-z])").expect("valid model size regex"));
 
-const ROUTE: &str = "You decide who does a coding task. Output exactly one word: local or team. local: one small edit in a single file. team: several files, the whole project, investigation, review, design, debugging, or many steps.
+const ROUTE: &str = "Decide who does a coding task. Answer local or team.
+local: the task states the exact small change to make, and it touches one file.
+team: everything else. A symptom with no known cause, a question, a review, or a feature with several parts is team.
+If unsure, answer team.
 Examples:
 Task: Fix a typo in one file. -> local
+Task: Messages arrive twice for some users. -> team
 Task: Change one setting value in a config file. -> local
+Task: How does caching work here? -> team
 Task: Add one small function to a file. -> local
-Task: Add a login system to the app. -> team
-Task: Find and fix an intermittent crash. -> team
-Task: Redesign how data is stored. -> team
-Task: Change how every screen looks. -> team
-Task: Check all the code for problems. -> team";
-
-const KIND: &str = "What kind of work is this task? Output one word. build: write or change features. fix: something is broken, find why and repair it. study: only read, review, compare, explain or design.
-Examples:
-Task: Add a settings page. -> build
-Task: The app crashes on start. -> fix
-Task: Explain how caching works here. -> study";
+Task: Let users share folders with each other. -> team
+Task: Correct the wrong label on a button. -> local
+Task: The screen goes blank after an hour. -> team
+Task: Which modules are hardest to test? -> team";
 
 static BROAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(whole|entire|every|everywhere|across|codebase|flaky|intermittent(ly)?|randomly|investigate|audit|architecture|migrat(e|ion)|refactor|redesign|bug|debug(ging)?|crash(es|ed|ing)?|broken|failing|regression|race condition|memory leak|not working|does nothing|find (out )?why)\b")
@@ -256,7 +260,11 @@ pub async fn make(router: &Router, request: Request) -> Result<Plan> {
     }
     let kind = match router
         .classifier()
-        .choose(KIND, &question, &["build", "fix", "study"])
+        .choose(
+            WORK,
+            &work_question(&request.task),
+            &["build", "fix", "study"],
+        )
         .await?
     {
         "fix" => Kind::Fix,

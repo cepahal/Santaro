@@ -219,7 +219,7 @@ impl WorkerLink {
     }
 }
 
-const SHARED_RULES: &str = "List the files each subtask edits in `files`, files it only reads in `reads`, and files it may touch later in `intents`; Santaro leases those claims, runs overlapping writers in isolated worktrees and merges them back, and reports a `conflict` status when a merge needs a person. Your own run stays responsible for the result: check what subtasks return before you report COMPLETE.";
+const SHARED_RULES: &str = "The local model opens files of at most 32,000 bytes and sees only your subtask text and the files it opens. Give it one exact change in one or two small files and state the expected result. Keep changes to larger files for yourself or a larger agent. List the files each subtask edits in `files`, files it only reads in `reads`, and files it may touch later in `intents`; Santaro leases those claims, runs overlapping writers in isolated worktrees and merges them back, and reports a `conflict` status when a merge needs a person. Your own run stays responsible for the result: check what subtasks return before you report COMPLETE.";
 
 fn worker_tools(
     model: Backend,
@@ -241,8 +241,13 @@ fn worker_tools(
         } else {
             "[--model ollama|codex|claude]".into()
         };
+        let verify = if model == Backend::Codex {
+            ""
+        } else {
+            " [--verify \"<test command>\"]"
+        };
         format!(
-            "To delegate, write the subtask to a file, then run from your shell: `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> {flags} [--files a,b] [--reads c,d] [--intents e] [--read-only]`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON."
+            "To delegate, write the subtask to a file, then run from your shell: `& \"{exe}\" delegate --dir \"{dir}\" --prompt-file <file> {flags} [--files a,b] [--reads c,d] [--intents e] [--read-only]{verify}`. It runs outside your sandbox, blocks until the subtask finishes and prints its digest as JSON."
         )
     } else {
         let checks = if run_commands {

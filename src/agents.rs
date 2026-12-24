@@ -1,6 +1,6 @@
 use crate::{
     classifier::ollama_url,
-    config::{Backend, Config, custom_model},
+    config::{Backend, ClassifierConfig, Config, custom_model},
     locate, models,
 };
 use anyhow::{Context, Result};
@@ -179,6 +179,12 @@ fn completes(show: &Value) -> bool {
         .is_none_or(|list| list.iter().any(|item| item == "completion"))
 }
 
+fn only_classifies(classifier: &ClassifierConfig, worker: &str, name: &str) -> bool {
+    classifier.enabled
+        && models::same_ollama_model(name, &classifier.model)
+        && !models::same_ollama_model(name, worker)
+}
+
 async fn ollama(config: &Config) -> Result<Vec<Agent>> {
     let endpoint = config
         .local
@@ -191,7 +197,9 @@ async fn ollama(config: &Config) -> Result<Vec<Agent>> {
         .with_context(|| format!("Ollama at {endpoint}"))?;
     let mut agents = Vec::new();
     for model in installed {
-        if custom_model(&model.name) {
+        if custom_model(&model.name)
+            || only_classifies(&config.classifier, &config.local.model, &model.name)
+        {
             continue;
         }
         let show: Value = http
@@ -327,5 +335,30 @@ mod tests {
             &json!({ "capabilities": ["completion", "tools"] })
         ));
         assert!(completes(&json!({})));
+    }
+
+    #[test]
+    fn the_classifier_model_is_not_offered_as_an_agent_unless_it_is_also_the_worker() {
+        let mut classifier = ClassifierConfig {
+            model: "qwen3.5-router:0.8b".into(),
+            ..ClassifierConfig::default()
+        };
+        assert!(only_classifies(
+            &classifier,
+            "qwen3.5:4b",
+            "qwen3.5-router:0.8b"
+        ));
+        assert!(!only_classifies(&classifier, "qwen3.5:4b", "qwen3.5:4b"));
+        assert!(!only_classifies(
+            &classifier,
+            "qwen3.5-router:0.8b",
+            "qwen3.5-router:0.8b"
+        ));
+        classifier.enabled = false;
+        assert!(!only_classifies(
+            &classifier,
+            "qwen3.5:4b",
+            "qwen3.5-router:0.8b"
+        ));
     }
 }
