@@ -1,6 +1,7 @@
 use crate::{
     config::{Backend, BackendConfig},
     observed::Observed,
+    report,
     token_usage::TokenCounter,
 };
 use anyhow::{Context, Result};
@@ -701,10 +702,8 @@ impl Db {
     }
 
     pub fn fail_internal(&self, id: &str) -> Result<()> {
-        self.abandon(
-            id,
-            "Internal execution error. Check the server log and the last checkpoint.",
-        )
+        let reason = "Internal execution error. Check the server log and the last checkpoint.";
+        self.abandon(id, &report::attach("santaro", "failed", reason, ""))
     }
 
     pub fn abandon(&self, id: &str, reason: &str) -> Result<()> {

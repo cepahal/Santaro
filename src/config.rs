@@ -1,3 +1,4 @@
+use crate::defaults::{CLASSIFIER_MODEL, LOCAL_MODEL};
 use anyhow::{Context, Result, ensure};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ pub enum Backend {
     Codex,
     Agy,
     Claude,
-    #[schemars(description = "opencode running a local model (e.g. qwen3.5:4b through Ollama).")]
+    #[schemars(description = "opencode running a local model (e.g. through Ollama).")]
     Opencode,
     #[schemars(description = "Native file editing through the local Ollama HTTP API.")]
     Ollama,
@@ -105,7 +106,7 @@ impl Default for LocalConfig {
         Self {
             enabled: true,
             endpoint: None,
-            model: "qwen3.5:4b".into(),
+            model: LOCAL_MODEL.into(),
             timeout_ms: 120_000,
             max_steps: 14,
             command_timeout_seconds: 300,
@@ -167,7 +168,7 @@ impl Default for ClassifierConfig {
         Self {
             enabled: true,
             endpoint: "http://127.0.0.1:11434".into(),
-            model: "qwen3.5:0.8b".into(),
+            model: CLASSIFIER_MODEL.into(),
             timeout_ms: 60000,
         }
     }
@@ -352,7 +353,7 @@ impl Config {
         }
         ensure!(
             !custom_model(&config.classifier.model) && !custom_model(&config.local.model),
-            "Replace custom Santaro models with qwen3.5:0.8b and qwen3.5:4b in {}",
+            "Replace custom Santaro models with {CLASSIFIER_MODEL} and {LOCAL_MODEL} in {}",
             path.display()
         );
         config.source = Self::path_hint();

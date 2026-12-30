@@ -46,17 +46,16 @@ fn claude(catalog: &str) -> Result<Vec<Agent>> {
     let aliases = config["provider_alias_targets"]
         .as_object()
         .context("no model aliases")?;
-    let mut agents = Vec::new();
+    let mut current = Vec::new();
+    let mut pinned = Vec::new();
     for model in models {
         let Some(id) = model["id"].as_str() else {
             continue;
         };
-        let Some((alias, _)) = aliases
+        let alias = aliases
             .iter()
             .find(|(_, target)| target["default"].as_str() == Some(id))
-        else {
-            continue;
-        };
+            .map(|(alias, _)| alias.as_str());
         if model["disabled"] == true {
             continue;
         }
@@ -73,8 +72,19 @@ fn claude(catalog: &str) -> Result<Vec<Agent>> {
         };
         let name = model["name"].as_str().unwrap_or(id);
         let label = format!("Claude Code \u{b7} {name}");
-        agents.push(agent(Backend::Claude, Some(alias), label, &efforts));
+        let group = if alias.is_some() {
+            &mut current
+        } else {
+            &mut pinned
+        };
+        group.push(agent(
+            Backend::Claude,
+            Some(alias.unwrap_or(id)),
+            label,
+            &efforts,
+        ));
     }
+    let agents: Vec<Agent> = current.into_iter().chain(pinned).collect();
     anyhow::ensure!(!agents.is_empty(), "it lists no usable model");
     Ok(agents)
 }
@@ -268,11 +278,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_models_are_whatever_each_alias_points_at_in_the_catalog() {
+    fn every_enabled_claude_model_is_listed_with_the_aliased_ones_first() {
         let catalog = r#"{"catalog":{"config":{
             "models":[
+                {"id":"claude-newer-8","name":"Newer 8","runtime":{"effort_levels":["low"]}},
+                {"id":"claude-gone-1","name":"Gone 1","disabled":true},
                 {"id":"claude-newer-9","name":"Newer 9","runtime":{"effort_levels":["low","max"]}},
-                {"id":"claude-old-1","name":"Old 1"},
                 {"id":"claude-small-2","name":"Small 2"}
             ],
             "provider_alias_targets":{
@@ -293,6 +304,12 @@ mod tests {
                     Some("small"),
                     "Claude Code \u{b7} Small 2".into(),
                     &["default"],
+                ),
+                agent(
+                    Backend::Claude,
+                    Some("claude-newer-8"),
+                    "Claude Code \u{b7} Newer 8".into(),
+                    &["low"],
                 ),
             ]
         );

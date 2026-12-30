@@ -151,7 +151,11 @@ enum Fixture {
     QuotaText,
     QuotaTextFail,
     Orphan,
+    ReportsWhenAsked,
 }
+
+const ASKED: &str = "A failure report is required";
+const GIVEN: &str = "Tried: ran the suite\nFailed: no database\nNext steps: start it";
 
 fn answer(text: &str) -> Vec<Value> {
     vec![
@@ -181,7 +185,7 @@ fn events(fixture: Fixture) -> Vec<Value> {
         }})],
         Fixture::QuotaText => [quoted_quota(), success()].concat(),
         Fixture::QuotaTextFail => quoted_quota(),
-        Fixture::Fail | Fixture::Quota | Fixture::Long => Vec::new(),
+        Fixture::Fail | Fixture::Quota | Fixture::Long | Fixture::ReportsWhenAsked => Vec::new(),
     }
 }
 
@@ -192,10 +196,20 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
     let command = match fixture {
         Fixture::Fail => "[Console]::WriteLine('first checkpoint'); exit 23",
         Fixture::Quota => "[Console]::Error.WriteLine('HTTP 429 quota exceeded'); exit 29",
-        Fixture::Long => "[Console]::WriteLine('durable checkpoint'); Start-Sleep -Seconds 8",
+        Fixture::Long => {
+            "if ([Console]::In.ReadToEnd().Contains('A failure report is required')) { exit 0 }; [Console]::WriteLine('durable checkpoint'); Start-Sleep -Seconds 8"
+        }
         _ => "",
     };
     let mut command = command.to_owned();
+    if matches!(fixture, Fixture::ReportsWhenAsked) {
+        let line = |text: &str| answer(text)[0].to_string();
+        command = format!(
+            "if ([Console]::In.ReadToEnd().Contains('{ASKED}')) {{ [Console]::WriteLine('{}') }} else {{ [Console]::WriteLine('{}') }}; exit 0",
+            line(GIVEN),
+            line("SANTARO_STATUS: INCOMPLETE stopped early")
+        );
+    }
     if command.is_empty() {
         for event in events(fixture) {
             command.push_str(&format!("[Console]::WriteLine('{event}'); "));
@@ -224,10 +238,20 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
     let command = match fixture {
         Fixture::Fail => "printf 'first checkpoint\\n'; exit 23",
         Fixture::Quota => "printf 'HTTP 429 quota exceeded\\n' >&2; exit 29",
-        Fixture::Long => "printf 'durable checkpoint\\n'; sleep 8",
+        Fixture::Long => {
+            "grep -q 'A failure report is required' && exit 0; printf 'durable checkpoint\\n'; sleep 8"
+        }
         _ => "",
     };
     let mut command = command.to_owned();
+    if matches!(fixture, Fixture::ReportsWhenAsked) {
+        let line = |text: &str| answer(text)[0].to_string();
+        command = format!(
+            "if grep -q '{ASKED}'; then printf '%s\\n' '{}'; else printf '%s\\n' '{}'; fi; exit 0",
+            line(GIVEN),
+            line("SANTARO_STATUS: INCOMPLETE stopped early")
+        );
+    }
     if command.is_empty() {
         for event in events(fixture) {
             command.push_str(&format!("printf '%s\\n' '{event}'; "));
@@ -550,7 +574,13 @@ fn a_quota_error_still_spills_to_the_next_backend() -> Result<()> {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["model"], "codex");
     assert_eq!(attempts[0]["exit_code"], 29);
-    assert_eq!(attempts[0]["reason"], "CLI reported a rate or quota limit");
+    assert!(
+        attempts[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("CLI reported a rate or quota limit"),
+        "{result}"
+    );
     assert_eq!(attempts[1]["model"], "agy");
     let report = session.tool("get_usage_report", json!({}))?;
     assert!(report["models"][0]["cooldown_until_unix"].is_number());
@@ -572,7 +602,11 @@ fn unfinished_work_fails_over_without_cooldown() -> Result<()> {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["status"], "incomplete");
     assert_eq!(attempts[0]["exit_code"], 0);
-    assert_eq!(attempts[0]["reason"], "tests could not run");
+    let report = attempts[0]["reason"].as_str().unwrap();
+    assert!(report.starts_with("tests could not run"), "{report}");
+    for part in ["Failure report (codex", "Tried:", "Failed:", "Next steps:"] {
+        assert!(report.contains(part), "{report}");
+    }
     assert_eq!(attempts[1]["model"], "agy");
     assert_eq!(attempts[1]["status"], "incomplete");
     let report = session.tool("get_usage_report", json!({}))?;
@@ -597,7 +631,30 @@ fn stays_incomplete_with_reasons_when_no_backend_finishes() -> Result<()> {
     for part in [
         "codex: tests could not run",
         "agy: PERMISSION_DENIED",
+        "Failure report (codex",
+        "Failure report (agy",
+        "Next steps:",
         "preferred_model=\"ollama\"",
+    ] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_worker_that_skips_the_report_is_asked_for_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = config(dir.path(), [Fixture::ReportsWhenAsked; 3], 10)?;
+    let mut session = Session::start(&config)?;
+    let mut task = args(dir.path());
+    task["no_failover"] = true.into();
+    let result = session.tool("route_task", task)?;
+    let reason = result["reason"].as_str().unwrap();
+    for part in [
+        "Failure report (codex, written by the worker)",
+        "Tried: ran the suite",
+        "Failed: no database",
+        "Next steps: start it",
     ] {
         assert!(reason.contains(part), "{reason}");
     }

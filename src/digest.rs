@@ -1,4 +1,7 @@
-use crate::db::{AttemptStatus, TaskStatus};
+use crate::{
+    db::{AttemptStatus, TaskStatus},
+    report,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -38,7 +41,13 @@ pub struct TaskDigest {
 }
 
 pub fn task(status: &TaskStatus) -> TaskDigest {
-    let latest = status.attempts.last().map(attempt);
+    let mut latest = status.attempts.last().map(attempt);
+    if let Some(reason) = latest.as_mut().and_then(|latest| latest.reason.as_mut())
+        && let Some(whole) = &status.reason
+        && whole.contains(report::blocks(reason))
+    {
+        reason.truncate(reason.len() - report::blocks(reason).len());
+    }
     let earlier = status
         .attempts
         .iter()
@@ -51,7 +60,7 @@ pub fn task(status: &TaskStatus) -> TaskDigest {
         task_id: status.task_id.clone(),
         status: status.status.clone(),
         elapsed_seconds: status.elapsed_seconds,
-        reason: status.reason.as_deref().map(|r| clip(r, 600)),
+        reason: status.reason.as_deref().map(|r| report::shorten(r, 600)),
         latest,
         earlier_attempts: earlier,
         confirmation: status
@@ -80,7 +89,7 @@ pub fn attempt(attempt: &AttemptStatus) -> AttemptDigest {
     AttemptDigest {
         model: attempt.model.clone(),
         status: attempt.status.clone(),
-        reason: attempt.reason.as_deref().map(|r| clip(r, 600)),
+        reason: attempt.reason.as_deref().map(|r| report::shorten(r, 600)),
         answer: answer.map(|a| tail_keep_start(&a, ANSWER_LIMIT)),
         last_activity: reading.activity,
         warning: reading.warning,
@@ -90,14 +99,14 @@ pub fn attempt(attempt: &AttemptStatus) -> AttemptDigest {
 }
 
 #[derive(Default)]
-struct Reading {
-    answer: Option<String>,
-    activity: Option<String>,
-    warning: Option<String>,
-    errors: Vec<String>,
+pub struct Reading {
+    pub answer: Option<String>,
+    pub activity: Option<String>,
+    pub warning: Option<String>,
+    pub errors: Vec<String>,
 }
 
-fn read(stdout: &str) -> Reading {
+pub fn read(stdout: &str) -> Reading {
     let mut reading = Reading::default();
     let mut errors = Vec::new();
     for line in stdout.lines() {

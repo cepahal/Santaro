@@ -6,6 +6,7 @@ mod claims;
 mod classifier;
 mod config;
 mod db;
+mod defaults;
 mod digest;
 mod discovery;
 mod evidence;
@@ -18,6 +19,7 @@ mod models;
 mod observed;
 mod plan;
 mod relay;
+mod report;
 mod router;
 mod runner;
 mod token_usage;
@@ -683,10 +685,11 @@ impl Server {
                 "Cancel tasks that stall or go wrong with cancel_task. If confirmation is required and ",
                 "a spillover backend is offered, re-route to the first spillover without asking; ask me ",
                 "only before force_override=true. If a task ",
-                "finishes incomplete, failed, or blocked, do not finish it yourself: re-route the ",
+                "finishes incomplete, failed, or blocked, read its failure reports (what was tried, ",
+                "what failed, next steps) and do not finish it yourself: re-route the ",
                 "leftover work to another backend via route_task. If no backend can complete it, ",
                 "hand it to a separate Claude session when you can start one, and otherwise report ",
-                "it to me with the reasons. For ",
+                "it to me with the reasons and those reports. For ",
                 "each route_task, set baton.title to a short work label and baton.domain to its work ",
                 "area when known. Reuse one baton.orchestrator_id UUID in this conversation. In ",
                 "baton.depends_on, include the task IDs of earlier runs whose work this task uses, ",

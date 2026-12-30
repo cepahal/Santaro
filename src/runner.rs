@@ -1,3 +1,5 @@
+mod ask;
+
 use crate::token_usage::TokenCounter;
 use crate::{
     config::{Backend, Config, prompt_prefix},
@@ -5,6 +7,7 @@ use crate::{
     flow::{self, Chain, Layer},
     keegan::{self, Access, Keegan},
     observed::{self, Observed},
+    report,
 };
 use anyhow::{Context, Result};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
@@ -281,6 +284,72 @@ fn isolation_note() -> &'static str {
 }
 
 impl Run<'_> {
+    fn pin(&self, args: &mut Vec<String>) {
+        if let Some(name) = self.model_name {
+            model_args(self.model, name, args);
+        }
+        if self.model == Backend::Opencode && !args.iter().any(|arg| arg == "--dir") {
+            let at = usize::from(args.first().is_some_and(|arg| arg == "run"));
+            args.splice(
+                at..at,
+                ["--dir".to_string(), self.working_dir.display().to_string()],
+            );
+        }
+    }
+
+    fn command(&self, args: &[String], extra: &[(String, String)]) -> CommandWrap {
+        let backend = self.config.backend(self.model);
+        let cap = self.config.routing.worker_context_tokens;
+        let mut command = CommandWrap::with_new(self.binary, |command| {
+            command
+                .args(args)
+                .current_dir(self.working_dir)
+                .env("PWD", self.working_dir);
+            if self.model == Backend::Codex {
+                command
+                    .env_remove("CODEX_WINDOWS_REGISTERED_CORE")
+                    .env_remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY")
+                    .env_remove("CODEX_THREAD_ID")
+                    .env_remove("CODEX_SESSION_ID")
+                    .env_remove("CODEX_MCP_PARENT_PID")
+                    .env_remove("CODEX_MCP_PARENT_BINDING");
+            }
+            for (key, value) in extra {
+                command.env(key, value);
+            }
+            command.env("PATH", self.child_path);
+            command.env_remove(flow::RECEIPT_VAR);
+            if self.model == Backend::Claude {
+                command.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cap.to_string());
+            }
+            if let Some(pin) = (self.model == Backend::Opencode)
+                .then(|| opencode_pin(args))
+                .flatten()
+            {
+                command.env("OPENCODE_CONFIG_CONTENT", pin);
+            }
+            if let (Some(account), Some(var)) =
+                (self.account, crate::accounts::home_var(self.model))
+            {
+                command.env(var, &account.home);
+            }
+            command
+                .stdin(if backend.stdin_prompt {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        });
+        #[cfg(unix)]
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(windows)]
+        command.wrap(process_wrap::tokio::JobObject);
+        command.wrap(KillOnDrop);
+        command
+    }
+
     pub async fn execute(self) -> Result<Outcome> {
         let evidence =
             crate::evidence::Snapshot::capture(self.request, self.working_dir, self.config);
@@ -387,16 +456,7 @@ impl Run<'_> {
             let at = usize::from(args.first().is_some_and(|arg| arg == "exec"));
             args.splice(at..at, extra);
         }
-        if let Some(name) = self.model_name {
-            model_args(self.model, name, &mut args);
-        }
-        if self.model == Backend::Opencode && !args.iter().any(|arg| arg == "--dir") {
-            let at = usize::from(args.first().is_some_and(|arg| arg == "run"));
-            args.splice(
-                at..at,
-                ["--dir".to_string(), self.working_dir.display().to_string()],
-            );
-        }
+        self.pin(&mut args);
         let relay = match delegating.filter(|_| self.model == Backend::Codex && routing.codex_relay)
         {
             Some(worker) => Some(
@@ -424,53 +484,7 @@ impl Run<'_> {
         if let Some(relay) = &relay {
             agy_env.extend(relay.env());
         }
-        let mut command = CommandWrap::with_new(self.binary, |command| {
-            command
-                .args(&args)
-                .current_dir(self.working_dir)
-                .env("PWD", self.working_dir);
-            if self.model == Backend::Codex {
-                command
-                    .env_remove("CODEX_WINDOWS_REGISTERED_CORE")
-                    .env_remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY")
-                    .env_remove("CODEX_THREAD_ID")
-                    .env_remove("CODEX_SESSION_ID")
-                    .env_remove("CODEX_MCP_PARENT_PID")
-                    .env_remove("CODEX_MCP_PARENT_BINDING");
-            }
-            for (key, value) in &agy_env {
-                command.env(key, value);
-            }
-            command.env("PATH", self.child_path);
-            command.env_remove(flow::RECEIPT_VAR);
-            if self.model == Backend::Claude {
-                command.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cap.to_string());
-            }
-            if let Some(pin) = (self.model == Backend::Opencode)
-                .then(|| opencode_pin(&args))
-                .flatten()
-            {
-                command.env("OPENCODE_CONFIG_CONTENT", pin);
-            }
-            if let (Some(account), Some(var)) =
-                (self.account, crate::accounts::home_var(self.model))
-            {
-                command.env(var, &account.home);
-            }
-            command
-                .stdin(if backend.stdin_prompt {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-        });
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        command.wrap(KillOnDrop);
+        let mut command = self.command(&args, &agy_env);
 
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -495,7 +509,7 @@ impl Run<'_> {
                     },
                     "failed",
                     None,
-                    Some(&reason),
+                    Some(&report::attach(self.model.name(), "failed", &reason, "")),
                     Some(routing.failure_backoff_seconds as i64),
                 )?;
                 return Ok(Outcome::Failed);
@@ -745,7 +759,30 @@ impl Run<'_> {
         } else {
             reason
         };
-        let cooldown = match outcome {
+        let mut estimate_asked = 0.0;
+        let mut tokens_asked = None;
+        let mut asked = report::Asked::No;
+        if outcome == Outcome::RateLimited {
+            asked = report::Asked::Quota;
+        } else if let Some(why) = reason
+            .as_deref()
+            .filter(|_| !matches!(outcome, Outcome::Completed | Outcome::Cancelled))
+        {
+            let seen =
+                crate::digest::read(&String::from_utf8_lossy(stdout.bytes.make_contiguous()));
+            if !report::complete(why, seen.answer.as_deref().unwrap_or_default()) {
+                let asking = Instant::now();
+                let answered = self
+                    .ask_for_report(why, inspector.session.as_deref(), seen.activity.as_deref())
+                    .await;
+                estimate_asked = backend.estimate(answered.bytes, asking.elapsed().as_secs_f64());
+                tokens_asked = answered.tokens;
+                asked = answered.reply;
+            }
+        }
+        let spent = matches!(asked, report::Asked::Quota);
+        let cooled = if spent { Outcome::RateLimited } else { outcome };
+        let cooldown = match cooled {
             Outcome::RateLimited if self.account.is_some() => {
                 let account = self.account.expect("checked");
                 self.db.set_cooldown(
@@ -758,7 +795,22 @@ impl Run<'_> {
             Outcome::Failed | Outcome::TimedOut => Some(routing.failure_backoff_seconds as i64),
             Outcome::Completed | Outcome::Incomplete | Outcome::Cancelled => None,
         };
+        let reason = reason.map(|reason| match outcome {
+            Outcome::Completed => reason,
+            _ => report::attach_asked(
+                self.model.name(),
+                outcome.status(),
+                &reason,
+                &String::from_utf8_lossy(stdout.bytes.make_contiguous()),
+                &asked,
+            ),
+        });
         let (stdout_bytes, stderr_bytes, estimate) = checkpoint(&stdout, &stderr);
+        let estimate = estimate + estimate_asked;
+        let total = match (tokens.total, tokens_asked) {
+            (None, None) => None,
+            (ran, asked) => Some(ran.unwrap_or(0).saturating_add(asked.unwrap_or(0))),
+        };
         self.db.finish_attempt(
             self.attempt,
             &Checkpoint {
@@ -769,7 +821,7 @@ impl Run<'_> {
                 estimate,
                 stdout_chunk: &stdout.pending,
                 stderr_chunk: &stderr.pending,
-                tokens: tokens.total,
+                tokens: total,
             },
             outcome.status(),
             exit.and_then(|status| status.code()),
@@ -788,7 +840,7 @@ impl Run<'_> {
         match self.model {
             Backend::Claude => inspector.observed.clone(),
             Backend::Codex => {
-                let thread = inspector.thread_id.as_deref()?;
+                let thread = inspector.session.as_deref()?;
                 let sessions = observed::codex_sessions_dir()?;
                 observed::codex_latest_for(&sessions, thread).map(|(_, reading)| reading)
             }
@@ -924,7 +976,7 @@ struct StdoutInspector {
     has_denied_actions: bool,
     denials: Vec<String>,
     observed: Option<Observed>,
-    thread_id: Option<String>,
+    session: Option<String>,
     stderr_tail: String,
     opencode_message: Option<String>,
     context: u64,
@@ -999,6 +1051,9 @@ impl StdoutInspector {
                 rate_limit = true;
             }
             self.extract_completion(model, &record);
+            if let Some(id) = session_id(model, &record) {
+                self.session = Some(id);
+            }
         }
         self.line.clear();
         self.skip_line = false;
@@ -1031,9 +1086,6 @@ impl StdoutInspector {
                         record["tool_name"].as_str().unwrap_or("a tool").to_string()
                     });
                 self.deny(target);
-            }
-            Backend::Codex if record["type"].as_str() == Some("thread.started") => {
-                self.thread_id = record["thread_id"].as_str().map(str::to_string);
             }
             Backend::Agy
                 if record["event"].as_str() == Some("step_update")
@@ -1103,6 +1155,20 @@ impl StdoutInspector {
             _ => {}
         }
     }
+}
+
+fn session_id(model: Backend, record: &Value) -> Option<String> {
+    let key = match model {
+        Backend::Claude => "session_id",
+        Backend::Codex => "thread_id",
+        Backend::Agy => "conversation_id",
+        Backend::Opencode => "sessionID",
+        Backend::Ollama => return None,
+    };
+    record[key]
+        .as_str()
+        .filter(|id| !id.starts_with('-') && validate_model_name(id).is_ok())
+        .map(str::to_string)
 }
 
 fn is_quota_event(model: Backend, record: &Value) -> bool {
