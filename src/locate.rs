@@ -508,6 +508,19 @@ mod tests {
         files.iter().map(String::as_str).collect()
     }
 
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "/c" };
+    const HOME: &str = if cfg!(windows) {
+        "C:/u/grant"
+    } else {
+        "/c/u/grant"
+    };
+    const HOMED: &[(&str, &str)] = &[("USERPROFILE", HOME), ("HOME", HOME)];
+
+    fn program(path: &str) -> String {
+        let extension = if cfg!(windows) { ".exe" } else { "" };
+        format!("{ROOT}/{path}{extension}")
+    }
+
     impl World {
         fn new(files: &[&str], working: &[&str], vars: &[(&str, &str)]) -> Self {
             Self {
@@ -659,77 +672,74 @@ mod tests {
 
     #[test]
     fn a_stale_store_path_falls_back_to_the_codex_home_cli() {
-        let cli = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
-        let files = bundle(cli);
-        let world = World::new(&refs(&files), &[cli], &[("USERPROFILE", "C:/u/grant")]);
-        assert_eq!(world.locate("C:/nowhere").unwrap(), PathBuf::from(cli));
+        let cli = program("u/grant/.codex/.sandbox-bin/codex");
+        let files = bundle(&cli);
+        let world = World::new(&refs(&files), &[&cli], HOMED);
+        let found = world.locate(&format!("{ROOT}/nowhere"));
+        assert_eq!(found.unwrap(), PathBuf::from(cli));
     }
 
     #[test]
     fn path_wins_over_the_install_directories_and_tries_every_extension() {
-        let on_path = "C:/tools/codex.cmd";
-        let home = "C:/u/grant/.codex/.sandbox-bin/codex.exe";
+        let on_path = if cfg!(windows) {
+            "C:/tools/codex.cmd"
+        } else {
+            "/c/tools/codex"
+        };
+        let installed = program("u/grant/.codex/.sandbox-bin/codex");
         let mut files = bundle(on_path);
-        files.extend(bundle(home));
-        let world = World::new(
-            &refs(&files),
-            &[on_path, home],
-            &[("USERPROFILE", "C:/u/grant")],
-        );
-        let found = world.locate("C:/tools");
+        files.extend(bundle(&installed));
+        let world = World::new(&refs(&files), &[on_path, &installed], HOMED);
+        let found = world.locate(&format!("{ROOT}/tools"));
         assert_eq!(found.unwrap(), PathBuf::from(on_path));
     }
 
     #[test]
     fn codex_home_overrides_the_default_location() {
-        let cli = "D:/codex-home/.sandbox-bin/codex.exe";
-        let files = bundle(cli);
-        let world = World::new(
-            &refs(&files),
-            &[cli],
-            &[
-                ("USERPROFILE", "C:/u/grant"),
-                ("CODEX_HOME", "D:/codex-home"),
-            ],
-        );
+        let cli = program("d/codex-home/.sandbox-bin/codex");
+        let codex_home = format!("{ROOT}/d/codex-home");
+        let files = bundle(&cli);
+        let mut vars = HOMED.to_vec();
+        vars.push(("CODEX_HOME", &codex_home));
+        let world = World::new(&refs(&files), &[&cli], &vars);
         assert_eq!(world.locate("").unwrap(), PathBuf::from(cli));
     }
 
     #[test]
     fn an_npm_global_install_is_found() {
-        let cli = "C:/u/grant/AppData/Roaming/npm/codex.cmd";
+        let cli = if cfg!(windows) {
+            "C:/u/grant/AppData/Roaming/npm/codex.cmd"
+        } else {
+            "/c/u/grant/.npm-global/bin/codex"
+        };
         let files = bundle(cli);
-        let world = World::new(&refs(&files), &[cli], &[("USERPROFILE", "C:/u/grant")]);
+        let world = World::new(&refs(&files), &[cli], HOMED);
         assert_eq!(world.locate("").unwrap(), PathBuf::from(cli));
     }
 
     #[test]
     fn a_stub_that_does_not_take_exec_is_refused_and_named() {
-        let stub = "C:/u/grant/AppData/Local/Microsoft/WindowsApps/codex.exe";
-        let files = bundle(stub);
-        let world = World::new(&refs(&files), &[], &[("USERPROFILE", "C:/u/grant")]);
-        let error = world
-            .locate("C:/u/grant/AppData/Local/Microsoft/WindowsApps")
-            .unwrap_err();
+        let stub = program("u/grant/AppData/Local/Microsoft/WindowsApps/codex");
+        let files = bundle(&stub);
+        let world = World::new(&refs(&files), &[], HOMED);
+        let folder = format!("{HOME}/AppData/Local/Microsoft/WindowsApps");
+        let error = world.locate(&folder).unwrap_err();
         assert!(error.contains("do not accept the arguments"), "{error}");
-        assert!(
-            error.replace('\\', "/").contains("WindowsApps/codex.exe"),
-            "{error}"
-        );
+        assert!(error.replace('\\', "/").contains(&stub), "{error}");
         assert!(error.contains("no exec subcommand"), "{error}");
     }
 
     #[test]
     fn a_working_binary_later_on_path_beats_a_refused_one() {
-        let stub = "C:/stubs/codex.exe";
-        let real = "C:/real/codex.exe";
-        let mut files = bundle(stub);
-        files.extend(bundle(real));
-        let world = World::new(&refs(&files), &[real], &[]);
-        assert_eq!(
-            world.locate("C:/stubs;C:/real").unwrap(),
-            PathBuf::from(real)
-        );
+        let stub = program("stubs/codex");
+        let real = program("real/codex");
+        let mut files = bundle(&stub);
+        files.extend(bundle(&real));
+        let world = World::new(&refs(&files), &[&real], &[]);
+        let folders = [format!("{ROOT}/stubs"), format!("{ROOT}/real")];
+        let path = std::env::join_paths(folders).unwrap();
+        let found = world.locate(path.to_str().unwrap());
+        assert_eq!(found.unwrap(), PathBuf::from(real));
     }
 
     #[cfg(windows)]

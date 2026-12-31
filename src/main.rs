@@ -1086,9 +1086,10 @@ async fn list_agents(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
+fn find_program(names: &[&str], usual: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
+        .chain(usual.iter().cloned())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| candidate.is_file())
 }
@@ -1101,13 +1102,17 @@ fn install_hosts(args: &[String]) -> anyhow::Result<()> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(std::path::PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("home directory unavailable"))?;
+    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    let mut usual = vec![home.join(".local/bin"), home.join(".claude/local")];
+    usual.extend(appdata.as_ref().map(|dir| dir.join("npm")));
     let env = hosts::Env {
+        claude: find_program(&["claude.exe", "claude.cmd", "claude"], &usual),
         home,
-        appdata: std::env::var_os("APPDATA").map(std::path::PathBuf::from),
+        appdata,
+        localappdata: std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from),
         os: hosts::Os::current(),
         exe: discovery::launcher_exe()?,
         dry_run,
-        claude: find_on_path(&["claude.exe", "claude.cmd", "claude"]),
     };
     for change in hosts::install_hosts(&env) {
         println!(

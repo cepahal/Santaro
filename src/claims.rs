@@ -35,6 +35,8 @@ pub enum Decision {
     Wait { holder: String, path: String },
 }
 
+pub const DISK_IGNORES_CAPITALS: bool = cfg!(any(windows, target_os = "macos"));
+
 pub fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     let path = path
@@ -42,7 +44,7 @@ pub fn normalize(path: &str) -> String {
         .map(|rest| format!("//{rest}"))
         .or_else(|| path.strip_prefix("//?/").map(str::to_string))
         .unwrap_or(path);
-    let path = if cfg!(windows) {
+    let path = if DISK_IGNORES_CAPITALS {
         path.to_lowercase()
     } else {
         path
@@ -370,7 +372,7 @@ mod tests {
     #[test]
     fn normalizes_and_overlaps_by_path_prefix() {
         assert_eq!(normalize("C:\\Repo\\./src\\..\\src\\a.ts"), {
-            if cfg!(windows) {
+            if DISK_IGNORES_CAPITALS {
                 "c:/repo/src/a.ts"
             } else {
                 "C:/Repo/src/a.ts"
@@ -383,6 +385,12 @@ mod tests {
         assert!(overlaps("/r/src", "/r/src/a.ts"));
         assert!(!overlaps("/r/src", "/r/srcx/a.ts"));
         assert_eq!(resolve(Path::new("/r"), "."), normalize("/r"));
+    }
+
+    #[test]
+    fn capitals_do_not_make_a_second_file_on_windows_or_mac() {
+        let same = overlaps(&normalize("/r/src/App.ts"), &normalize("/r/SRC/app.ts"));
+        assert_eq!(same, cfg!(any(windows, target_os = "macos")));
     }
 
     #[test]

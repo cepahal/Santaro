@@ -364,7 +364,11 @@ impl Db {
         let normalize = |p: &str| {
             let p = p.replace('\\', "/");
             let p = p.trim_end_matches('/').to_owned();
-            if cfg!(windows) { p.to_lowercase() } else { p }
+            if crate::claims::DISK_IGNORES_CAPITALS {
+                p.to_lowercase()
+            } else {
+                p
+            }
         };
         let under = query.under.as_deref().map(normalize);
         let mut statement = connection.prepare(

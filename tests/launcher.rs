@@ -158,6 +158,56 @@ fn replace_build(worker: &Path, broken: bool) -> Result<()> {
 }
 
 #[test]
+fn one_shot_commands_run_once_and_print_plain_text() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join(".cursor"))?;
+    let output = Command::new(env!("CARGO_BIN_EXE_santaro"))
+        .args(["install-hosts", "--dry-run"])
+        .env("SANTARO_WORKER", env!("CARGO_BIN_EXE_santaro-router"))
+        .env("USERPROFILE", dir.path())
+        .env("HOME", dir.path())
+        .env("APPDATA", dir.path())
+        .env("LOCALAPPDATA", dir.path())
+        .env("PATH", dir.path())
+        .stdin(Stdio::piped())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout.matches("mcp.json").count(), 1, "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn install_hosts_finds_a_claude_that_is_installed_but_not_on_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join(".claude"))?;
+    let bin = dir.path().join(".local/bin");
+    fs::create_dir_all(&bin)?;
+    let (name, body) = if cfg!(windows) {
+        ("claude.cmd", "@exit /b 1\r\n")
+    } else {
+        ("claude", "#!/bin/sh\nexit 1\n")
+    };
+    fs::write(bin.join(name), body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755))?;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_santaro-router"))
+        .args(["install-hosts", "--dry-run"])
+        .env("USERPROFILE", dir.path())
+        .env("HOME", dir.path())
+        .env("APPDATA", dir.path())
+        .env("LOCALAPPDATA", dir.path())
+        .env("PATH", dir.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("would run `claude mcp add"), "{stdout}");
+    Ok(())
+}
+
+#[test]
 fn swaps_in_new_builds_and_keeps_serving_when_one_is_broken() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let name = if cfg!(windows) {

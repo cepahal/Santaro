@@ -16,6 +16,7 @@ use tokio::{
 const POLL: Duration = Duration::from_millis(1000);
 const SETTLE: Duration = Duration::from_millis(1500);
 const HANDSHAKE: Duration = Duration::from_secs(60);
+const ONE_SHOT_COMMANDS: [&str; 4] = ["install-hosts", "delegate", "plan", "models"];
 
 fn log(message: &str) {
     eprintln!("[santaro launcher] {message}");
@@ -207,6 +208,18 @@ async fn main() -> anyhow::Result<()> {
         "santaro-router not found at {} (build it with `cargo build --release`, or set SANTARO_WORKER)",
         worker.display()
     );
+
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|first| ONE_SHOT_COMMANDS.iter().any(|name| first == *name))
+    {
+        let status = Command::new(&worker)
+            .args(env::args_os().skip(1))
+            .env("SANTARO_LAUNCHER", &me)
+            .status()
+            .await?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {

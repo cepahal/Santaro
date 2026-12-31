@@ -67,11 +67,39 @@ fn env(home: &Path, dry_run: bool) -> Env {
     Env {
         home: home.to_path_buf(),
         appdata: Some(home.join("AppData/Roaming")),
+        localappdata: Some(home.join("AppData/Local")),
         os: Os::current(),
         exe: home.join("bin/santaro-router"),
         dry_run,
         claude: None,
     }
+}
+
+fn claude_desktop_targets(env: &Env) -> Vec<String> {
+    install_hosts(env)
+        .into_iter()
+        .filter(|change| change.host == "Claude Desktop")
+        .map(|change| change.path.to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+#[test]
+fn windows_claude_desktop_is_registered_where_the_app_keeps_its_data() {
+    let home = tempfile::tempdir().unwrap();
+    let mut windows = env(home.path(), true);
+    windows.os = Os::Windows;
+    fs::create_dir_all(home.path().join("AppData/Roaming/Claude")).unwrap();
+    let roaming = claude_desktop_targets(&windows);
+    assert_eq!(roaming.len(), 1);
+    assert!(roaming[0].ends_with("AppData/Roaming/Claude/claude_desktop_config.json"));
+
+    fs::create_dir_all(home.path().join("AppData/Local/Claude-Data/claude_pkg")).unwrap();
+    let moved = claude_desktop_targets(&windows);
+    assert_eq!(moved.len(), 1);
+    assert!(
+        moved[0].ends_with("AppData/Local/Claude-Data/claude_pkg/claude_desktop_config.json"),
+        "{moved:?}"
+    );
 }
 
 fn hosts_home() -> tempfile::TempDir {
@@ -221,6 +249,8 @@ fn leaves_unparseable_configs_alone() {
 #[test]
 fn cli_install_hosts_uses_the_home_environment_only() {
     let home = hosts_home();
+    let desktop = home.path().join("AppData/Local/Claude-Data/claude_test");
+    fs::create_dir_all(&desktop).unwrap();
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_santaro-router"))
             .arg("install-hosts")
@@ -228,6 +258,7 @@ fn cli_install_hosts_uses_the_home_environment_only() {
             .env("USERPROFILE", home.path())
             .env("HOME", home.path())
             .env("APPDATA", home.path().join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.path().join("AppData/Local"))
             .env("PATH", "")
             .output()
             .unwrap();
@@ -245,6 +276,25 @@ fn cli_install_hosts_uses_the_home_environment_only() {
         home.path()
             .join(".cursor/rules/build-with-baton.mdc")
             .is_file()
+    );
+    if cfg!(windows) {
+        assert!(desktop.join("claude_desktop_config.json").is_file());
+    }
+}
+
+#[test]
+fn a_server_registered_under_another_casing_is_not_added_twice() {
+    let json = r#"{"mcpServers":{"Santaro":{"command":"old"}}}"#;
+    assert!(
+        hosts::json_with_server(Some(json), json!({ "command": "new" }))
+            .unwrap()
+            .is_none()
+    );
+    let toml = "[mcp_servers.Santaro]\ncommand = \"old\"\n";
+    assert!(
+        hosts::toml_with_server(Some(toml), Path::new("new"))
+            .unwrap()
+            .is_none()
     );
 }
 

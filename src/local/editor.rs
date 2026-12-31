@@ -280,13 +280,17 @@ impl Tools<'_> {
                     content.to_owned()
                 };
                 ensure!(!text.is_empty(), "Refused empty file");
-                if let Err(error) = syntax::check(&path, &text)
-                    && self
-                        .read(name)
-                        .map_or(true, |before| syntax::check(&path, &before).is_ok())
-                {
-                    bail!("Nothing was saved: the new content has a syntax error.\n{error}");
-                }
+                let unchecked = match syntax::check(&path, &text) {
+                    Ok(note) => note,
+                    Err(error)
+                        if self
+                            .read(name)
+                            .map_or(true, |before| syntax::check(&path, &before).is_ok()) =>
+                    {
+                        bail!("Nothing was saved: the new content has a syntax error.\n{error}")
+                    }
+                    Err(_) => None,
+                };
                 let parent = path.parent().context("No parent directory")?;
                 fs::create_dir_all(parent)?;
                 let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -300,7 +304,8 @@ impl Tools<'_> {
                 }
                 tmp.write_all(text.as_bytes())?;
                 tmp.persist(&path)?;
-                Ok(format!("Saved {name} ({} bytes).", text.len()))
+                let note = unchecked.map(|note| format!(" {note}")).unwrap_or_default();
+                Ok(format!("Saved {name} ({} bytes).{note}", text.len()))
             }
             _ => bail!("Unknown action"),
         }

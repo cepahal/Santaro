@@ -1,0 +1,34 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $version = (Get-Content docs/version.md | Where-Object { $_.Trim() })[-1].Trim()
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version."
+          }
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/Santaro | Out-Null
+          Copy-Item target/release/santaro.exe, target/release/santaro-router.exe, config.example.toml, README.md dist/Santaro
+          Compress-Archive -Path dist/Santaro -DestinationPath dist/Santaro-windows-x64.zip
+          $hash = (Get-FileHash dist/Santaro-windows-x64.zip).Hash.ToLower()
+          "$hash  Santaro-windows-x64.zip" | Set-Content -Encoding ascii dist/Santaro-windows-x64.zip.sha256
+      - name: Draft the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/Santaro-windows-x64.zip dist/Santaro-windows-x64.zip.sha256 --draft --generate-notes --verify-tag

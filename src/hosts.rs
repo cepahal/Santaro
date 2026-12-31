@@ -198,6 +198,7 @@ pub struct Change {
 pub struct Env {
     pub home: PathBuf,
     pub appdata: Option<PathBuf>,
+    pub localappdata: Option<PathBuf>,
     pub os: Os,
     pub exe: PathBuf,
     pub dry_run: bool,
@@ -205,16 +206,38 @@ pub struct Env {
 }
 
 impl Env {
-    fn claude_desktop_config(&self) -> PathBuf {
-        let dir = match self.os {
-            Os::Windows => self
-                .appdata
-                .clone()
-                .unwrap_or_else(|| self.home.join("AppData").join("Roaming")),
-            Os::Mac => self.home.join("Library").join("Application Support"),
-            Os::Linux => self.home.join(".config"),
+    fn claude_desktop_configs(&self) -> Vec<PathBuf> {
+        let dirs = match self.os {
+            Os::Windows => self.windows_claude_dirs(),
+            Os::Mac => vec![self.home.join("Library/Application Support/Claude")],
+            Os::Linux => vec![self.home.join(".config/Claude")],
         };
-        dir.join("Claude").join("claude_desktop_config.json")
+        dirs.into_iter()
+            .map(|dir| dir.join("claude_desktop_config.json"))
+            .collect()
+    }
+
+    fn windows_claude_dirs(&self) -> Vec<PathBuf> {
+        let packaged: Vec<PathBuf> = self
+            .localappdata
+            .iter()
+            .flat_map(|local| fs::read_dir(local.join("Claude-Data")))
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("claude") && entry.path().is_dir()
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if !packaged.is_empty() {
+            return packaged;
+        }
+        let roaming = self
+            .appdata
+            .clone()
+            .unwrap_or_else(|| self.home.join("AppData").join("Roaming"));
+        vec![roaming.join("Claude")]
     }
 }
 
@@ -332,6 +355,25 @@ fn entry(env: &Env) -> Value {
     Value::Object(entry)
 }
 
+fn is_santaro(name: &str) -> bool {
+    name.eq_ignore_ascii_case("santaro")
+}
+
+fn lists_santaro(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|root| {
+            Some(
+                root.get("mcpServers")?
+                    .as_object()?
+                    .keys()
+                    .any(|name| is_santaro(name)),
+            )
+        })
+        .unwrap_or(false)
+}
+
 pub fn json_with_server(existing: Option<&str>, entry: Value) -> Result<Option<String>> {
     let mut root: Value = match existing.map(str::trim).filter(|t| !t.is_empty()) {
         Some(text) => serde_json::from_str(text).context("config is not valid JSON")?,
@@ -345,7 +387,7 @@ pub fn json_with_server(existing: Option<&str>, entry: Value) -> Result<Option<S
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("`mcpServers` is not an object")?;
-    if servers.contains_key("santaro") {
+    if servers.keys().any(|name| is_santaro(name)) {
         return Ok(None);
     }
     servers.insert("santaro".into(), entry);
@@ -370,7 +412,7 @@ pub fn toml_with_server(existing: Option<&str>, exe: &Path) -> Result<Option<Str
     let servers = servers
         .as_table_like_mut()
         .context("`mcp_servers` is not a table")?;
-    if servers.contains_key("santaro") {
+    if servers.iter().any(|(name, _)| is_santaro(name)) {
         return Ok(None);
     }
     let mut entry = Table::new();
@@ -408,7 +450,7 @@ fn register_claude_code(env: &Env) -> Result<Change> {
             .output()
             .with_context(|| format!("could not run `{}`", cli.display()))
     };
-    if run(&["mcp", "get", "santaro"])?.status.success() {
+    if lists_santaro(&path) || run(&["mcp", "get", "santaro"])?.status.success() {
         return Ok(change("unchanged (MCP server)".into()));
     }
     if env.dry_run {
@@ -473,13 +515,14 @@ pub fn install_hosts(env: &Env) -> Vec<Change> {
         out.push(not_detected("Claude Code", home.join(".claude")));
     }
 
-    let desktop = env.claude_desktop_config();
-    if desktop.parent().is_some_and(Path::is_dir) {
-        out.push(guarded("Claude Desktop", &desktop, || {
-            register_json(env, "Claude Desktop", desktop.clone())
-        }));
-    } else {
-        out.push(not_detected("Claude Desktop", desktop));
+    for desktop in env.claude_desktop_configs() {
+        if desktop.parent().is_some_and(Path::is_dir) {
+            out.push(guarded("Claude Desktop", &desktop, || {
+                register_json(env, "Claude Desktop", desktop.clone())
+            }));
+        } else {
+            out.push(not_detected("Claude Desktop", desktop));
+        }
     }
 
     if home.join(".codex").is_dir() {

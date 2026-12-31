@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WAIT: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(40);
 
 struct Session {
     child: Child,
@@ -786,7 +786,7 @@ fn streams_progress_and_stops_after_timeout() -> Result<()> {
     let config = config(
         dir.path(),
         [Fixture::Long, Fixture::Success, Fixture::Success],
-        3,
+        6,
     )?;
     let mut session = Session::start(&config)?;
     session.tool("calibrate_usage", json!({"model": "agy", "weekly_pct": 75}))?;
@@ -993,7 +993,12 @@ fn queues_overlapping_work_waits_without_polling_and_cancels() -> Result<()> {
         Ok(response["task_id"].as_str().unwrap().to_string())
     };
     let first = start(&mut session, json!(["src/app.ts"]))?;
-    let overlapping = start(&mut session, json!(["./SRC/app.ts"]))?;
+    let same_file = if cfg!(target_os = "linux") {
+        "./src/app.ts"
+    } else {
+        "./SRC/app.ts"
+    };
+    let overlapping = start(&mut session, json!([same_file]))?;
     let separate = start(&mut session, json!(["src/other.ts"]))?;
     let deadline = Instant::now() + WAIT;
     loop {

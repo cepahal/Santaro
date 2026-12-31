@@ -104,7 +104,7 @@ impl BatonDaemon {
                 )
             })?);
         }
-        for _ in 0..60 {
+        for _ in 0..600 {
             if TcpStream::connect(address).await.is_ok() {
                 return Ok(());
             }

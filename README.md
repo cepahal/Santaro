@@ -4,6 +4,8 @@ A local-first Rust MCP server for any MCP host that orchestrates: Claude Desktop
 
 ## Build and configure
 
+On Windows, a release ZIP holds `santaro.exe` and `santaro-router.exe`, which need no Visual C++ runtime. Extract it to a folder you will keep and run `.\santaro.exe install-hosts`. To cut a release, set the new version in `Cargo.toml` and `docs/version.md`, push a matching `v` tag, then publish the draft release that the tag builds.
+
 Santaro runs on macOS, Linux and Windows. Use Rust 1.91 or newer and install and authenticate the backends you want (any of Codex, Antigravity, Claude Code). Build the server with `cargo build --release --locked`, or install it onto your PATH with `cargo install --path . --locked`. Keep the `santaro` launcher and `santaro-router` worker together. Use the launcher for MCP and the worker for `delegate`. Windows builds use the `.exe` extension.
 
 With Ollama running, install the stock models once.
@@ -122,9 +124,11 @@ read them only through the HTTP feed.
 
 ## Verification
 
-**Windows deployment blocked on December 21, 2026**
+**Windows and Defender**
 
-Defender quarantined earlier builds and the rebuilt release router after a live test. Keep the Windows deployment on hold pending security review. The launcher now runs the installed router directly. Startup no longer renames binaries, creates executable copies in a shared temporary folder or invokes Cargo automatically. Close hosts before replacing locked Windows executables. Keep previously quarantined builds quarantined. The exact trigger is unknown.
+Defender quarantined builds between December 16 and 22, 2026. On December 30 a release build passed a custom scan, and a portable Baton package marked as downloaded ran a local task through the router with no detection (security intelligence 1.469.44.0). The cause of the earlier detections is unknown, the executables are unsigned, and no second physical PC has been tested, so a later definition update or SmartScreen may still warn. If Defender quarantines a build, do not add an exclusion: note the detection name and submit the file to Microsoft as a false positive.
+
+The launcher runs the installed router directly. Startup does not rename binaries, create executable copies in a shared temporary folder or invoke Cargo. Close hosts before replacing locked Windows executables.
 
 For a single ordered worker, Baton passes --standalone and --no-failover together with --model and optionally --model-name. The first flag prevents nested worker delegation and the second keeps provider selection under caller control. A Codex relay child only inherits an outer verification command for an identical, nonempty edit scope with the same read-only inputs.
 

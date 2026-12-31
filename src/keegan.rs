@@ -237,7 +237,7 @@ fn configured_in_claude(user_config: &Path) -> Vec<String> {
 fn normalize(path: &Path) -> PathBuf {
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.trim_end_matches('/');
-    PathBuf::from(if cfg!(windows) {
+    PathBuf::from(if crate::claims::DISK_IGNORES_CAPITALS {
         text.to_lowercase()
     } else {
         text.to_owned()
