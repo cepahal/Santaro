@@ -239,7 +239,7 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
         Fixture::Fail => "printf 'first checkpoint\\n'; exit 23",
         Fixture::Quota => "printf 'HTTP 429 quota exceeded\\n' >&2; exit 29",
         Fixture::Long => {
-            "grep -q 'A failure report is required' && exit 0; printf 'durable checkpoint\\n'; sleep 8"
+            "/usr/bin/grep -q 'A failure report is required' && exit 0; printf 'durable checkpoint\\n'; /bin/sleep 8"
         }
         _ => "",
     };
@@ -247,7 +247,7 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
     if matches!(fixture, Fixture::ReportsWhenAsked) {
         let line = |text: &str| answer(text)[0].to_string();
         command = format!(
-            "if grep -q '{ASKED}'; then printf '%s\\n' '{}'; else printf '%s\\n' '{}'; fi; exit 0",
+            "if /usr/bin/grep -q '{ASKED}'; then printf '%s\\n' '{}'; else printf '%s\\n' '{}'; fi; exit 0",
             line(GIVEN),
             line("SANTARO_STATUS: INCOMPLETE stopped early")
         );
@@ -257,7 +257,7 @@ fn command(fixture: Fixture) -> (String, Vec<String>) {
             command.push_str(&format!("printf '%s\\n' '{event}'; "));
         }
         if matches!(fixture, Fixture::Orphan) {
-            command.push_str("sleep 40 & ");
+            command.push_str("/bin/sleep 40 & ");
         }
         let code = i32::from(matches!(fixture, Fixture::QuotaTextFail));
         command.push_str(&format!("exit {code}"));

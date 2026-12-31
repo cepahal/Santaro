@@ -428,8 +428,11 @@ fn backups_are_private_and_pruned_to_the_newest_three() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let newest = backups.iter().max().unwrap();
-        let mode = fs::metadata(home.path().join(newest))
+        let new = backups
+            .iter()
+            .find(|f| !["-300", "-400", "-500"].iter().any(|old| f.ends_with(old)))
+            .unwrap();
+        let mode = fs::metadata(home.path().join(new))
             .unwrap()
             .permissions()
             .mode();
